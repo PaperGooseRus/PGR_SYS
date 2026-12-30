@@ -49,6 +49,7 @@ impl Location {
 pub(crate) struct Tool {
     pub active: Option<PathBuf>,
     pub path_candidate: Option<PathBuf>,
+    pub path_candidates: Vec<PathBuf>,
     pub pin_error: Option<String>,
     pub locations: Vec<Location>,
 }
@@ -176,7 +177,9 @@ pub(crate) fn scan(input: &Input) -> Result<Inventory, String> {
         let mut seen = HashSet::new();
 
         if let Ok(resolver) = &resolver {
-            tool.path_candidate = resolver.candidates(&item.command).into_iter().find(|c| !is_alias(&c.file)).map(|c| c.file);
+            tool.path_candidates = resolver.candidates(&item.command).into_iter()
+                .filter(|c| !is_alias(&c.file)).map(|c| c.file).collect();
+            tool.path_candidate = tool.path_candidates.first().cloned();
             match resolver.resolve(&item.command) {
                 Ok(file) => {
                     tool.active = Some(file.clone());

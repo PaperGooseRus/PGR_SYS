@@ -2,7 +2,7 @@
 use crate::{
     path::tool_key,
     tools::{catalog::{self,Item}, detection::Inventory, diagnostics, packages,
-        passport::{self,Bundle,Passport,Requirements}, providers::{self,Action,Operation,Request}, versions::Probes},
+        passport::{self,Bundle,Passport,Requirements}, providers::{self,Action,Operation,Request}, versions::Probes, presentation::{self,Tone}},
     workspace::Project,
 };
 use eframe::egui;
@@ -33,6 +33,7 @@ pub(crate) struct Management {
     requirement_name: String,
     requirement_version: String,
     pub jump: Option<String>,
+    pub jump_path: bool,
 }
 
 impl Management {
@@ -54,19 +55,12 @@ impl Management {
         ui.horizontal_wrapped(|ui|{
             for (section,label) in [(Section::Catalog,"Каталог"),(Section::Installed,"Установленные"),
                 (Section::Bundles,"Комплекты"),(Section::Profile,"Профиль проекта")]{
-                ui.selectable_value(&mut self.section,section,label);
+                let mut button=egui::Button::new(label).truncate();
+                if self.section==section{button=button.fill(ui.visuals().selection.bg_fill);}
+                if ui.add_sized([132.0,32.0],button).clicked(){self.section=section;}
             }
         });
     }
-    pub fn status(&self,ui:&mut egui::Ui){
-        if self.queue.busy(){ui.horizontal(|ui|{ui.spinner();ui.label("Выполняется операция менеджера пакетов…");});}
-        if let Some(result)=&self.queue.log{
-            let (title,log)=match result{Ok(t)=>("Журнал: операция завершена",t),Err(e)=>("Журнал: операция завершилась ошибкой",e)};
-            ui.collapsing(title,|ui|{egui::ScrollArea::vertical().id_salt("provider_log").max_height(180.0).show(ui,|ui|{ui.monospace(log);});});
-        }
-        if !self.message.is_empty(){ui.label(&self.message);}
-    }
-
     fn confirm(&mut self,operations:Vec<Operation>){
         if !operations.is_empty(){self.confirmation=operations;self.ack=false;}
     }
@@ -144,7 +138,7 @@ impl Management {
                     (providers::Provider::Vcpkg|providers::Provider::Conan,Action::Upgrade|Action::Remove)=>false,
                     _=>true
                 };
-                if ui.add_enabled(valid&&supported&&!blocked&&!self.queue.busy()&&!self.confirming(),egui::Button::new(action.title())).clicked(){selected=Some(action);}
+                if presentation::action(ui,valid&&supported&&!blocked&&!self.queue.busy()&&!self.confirming(),action.title(),150.0).clicked(){selected=Some(action);}
             }
         });
         if let Some(action)=selected {
@@ -214,30 +208,65 @@ impl Management {
         }
     }
 
-    pub fn bundles(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,inventory:Option<&Inventory>,manager:&packages::Manager,blocked:bool){
+    pub fn bundles(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,inventory:Option<&Inventory>,manager:&packages::Manager,probes:&Probes,blocked:bool){
         let mut bundles=passport::builtins();
         let builtin_count=bundles.len();
         bundles.extend(self.bundles.clone());
         self.selected_bundle=self.selected_bundle.min(bundles.len()-1);
         ui.heading("Комплекты инструментов");
-        ui.horizontal_wrapped(|ui|{
-            for (i,bundle) in bundles.iter().enumerate(){ui.selectable_value(&mut self.selected_bundle,i,&bundle.name);}
-        });
-        let bundle=bundles[self.selected_bundle].clone();
-        for (name,version) in &bundle.requirements {
-            let found=inventory.and_then(|i|i.tools.get(name)).is_some_and(|t|t.found());
-            ui.label(format!("{} · {} · {}",name,version,if found{"Найден"}else if inventory.is_none(){"Не проверен"}else{"Не найден"}));
+        ui.small("Готовность учитывает активный файл и проверенные точные требования.");
+        let columns=if ui.available_width()>900.0{3}else if ui.available_width()>500.0{2}else{1};
+        for (row, chunk) in bundles.chunks(columns).enumerate(){
+            ui.columns(columns,|uis|{
+                for (col,bundle) in chunk.iter().enumerate(){
+                    let i=row*columns+col;
+                    let ui=&mut uis[col];
+                    ui.push_id(i,|ui|{
+                        let ready=bundle.requirements.iter().filter(|(name,version)|{
+                            diagnostics::requirement_status(name,inventory.and_then(|i|i.tools.get(*name)),version,probes).1
+                        }).count();
+                        let total=bundle.requirements.len();
+                        ui.group(|ui|{
+                            ui.set_min_width(ui.available_width());
+                            let mut button=egui::Button::new(&bundle.name).truncate();
+                            if self.selected_bundle==i{button=button.fill(ui.visuals().selection.bg_fill);}
+                            if ui.add_sized([ui.available_width(),34.0],button).clicked(){self.selected_bundle=i;}
+                            let summary=bundle.requirements.keys().map(String::as_str).collect::<Vec<_>>().join(" · ");
+                            ui.add(egui::Label::new(&summary).truncate()).on_hover_text(summary);
+                            ui.small(if inventory.is_none(){"Готовность не проверена".to_owned()}else{format!("Готово: {ready} из {total}")});
+                            if inventory.is_some()&&total>0{
+                                ui.add(egui::ProgressBar::new(ready as f32/total as f32)
+                                    .desired_width(ui.available_width()).text(format!("{ready}/{total}")));
+                            }else{ui.small("Ожидается инвентаризация");}
+                        });
+                    });
+                }
+            });
         }
+        ui.separator();
+        let bundle=bundles[self.selected_bundle].clone();
+        ui.heading(&bundle.name);
+        egui::ScrollArea::horizontal().id_salt("bundle_requirements_scroll").show(ui,|ui|{
+        egui::Grid::new("bundle_requirements").striped(true).spacing([16.0,7.0]).show(ui,|ui|{
+            ui.strong("Команда");ui.strong("Требование");ui.strong("Готовность");ui.end_row();
+            for (name,version) in &bundle.requirements{
+                let (status,ok)=diagnostics::requirement_status(name,inventory.and_then(|i|i.tools.get(name)),version,probes);
+                ui.label(name);ui.label(if version=="*"{"Любая"}else{version});
+                presentation::status(ui,status,presentation::requirement_tone(status,ok));ui.end_row();
+            }
+        });
+        });
         ui.horizontal_wrapped(|ui|{
-            if ui.button("Добавить требования в профиль").clicked(){
+            if presentation::action(ui,true,"Добавить в профиль",190.0).clicked(){
                 for (k,v) in &bundle.requirements {project.profiles[index].requirements.entry(k.clone()).or_insert_with(||v.clone());}
                 self.message="Требования добавлены; существующие версии сохранены. Примените профиль.".into();
             }
-            if ui.add_enabled(!blocked&&!self.queue.busy()&&!self.confirming(),egui::Button::new("Установить недостающие")).clicked(){
+            if presentation::action(ui,!blocked&&!self.queue.busy()&&!self.confirming(),"Установить недостающие",190.0).clicked(){
                 self.plan(&bundle.requirements,project,index,inventory,manager);
             }
         });
-        ui.separator();ui.strong("Свой комплект");
+        ui.separator();
+        ui.collapsing("Редактор пользовательского комплекта",|ui|{
         if ui.button("Загрузить выбранный комплект в редактор").clicked(){
             self.bundle_name=bundle.name.clone();
             self.bundle_text=bundle.requirements.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("\n");
@@ -270,7 +299,9 @@ impl Management {
             && ui.button("Удалить выбранный свой комплект").clicked(){
             self.bundles.remove(self.selected_bundle-builtin_count);self.selected_bundle=0;self.dirty=true;
         }
-        ui.separator();ui.strong("Обмен комплектами");
+        });
+        ui.separator();
+        ui.collapsing("Импорт и экспорт комплектов",|ui|{
         self.file_controls(ui);
         ui.horizontal_wrapped(|ui|{
             if ui.button("Экспорт комплекта").clicked(){self.write(Passport{name:bundle.name,bundle:true,requirements:bundle.requirements,..Default::default()});}
@@ -284,9 +315,10 @@ impl Management {
                 self.selected_bundle=builtin_count+self.bundles.len()-1;
             }
         }
+        });
     }
 
-    pub fn profile(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,inventory:Option<&Inventory>,manager:&packages::Manager,probes:&mut Probes,blocked:bool){
+    pub fn profile(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,inventory:Option<&Inventory>,manager:&packages::Manager,probes:&mut Probes,blocked:bool,applied:bool){
         ui.heading("Требования и диагностика профиля");
         ui.small("Версия * означает любую. Закрепление файла и требование к версии — разные настройки. Изменения сохраняются через «Применить профиль».");
         ui.horizontal_wrapped(|ui|{
@@ -303,48 +335,81 @@ impl Management {
         let mut remove=None;
         let mut probe_jobs=Vec::new();
         let items=catalog::items(&project.profiles[index].tools);
-        for(name,version)in &requirements{
-            let tool=inventory.and_then(|i|i.tools.get(name));
-            let(status,ok)=diagnostics::requirement_status(name,tool,version,probes);
-            ui.push_id(name,|ui|{
-                ui.horizontal_wrapped(|ui|{
-                    ui.strong(format!("{name} {version}"));
-                    ui.label(if ok{egui::RichText::new(status).color(egui::Color32::from_rgb(80,165,100))}else{egui::RichText::new(status)});
-                    if ui.button("Карточка").clicked(){self.jump=Some(name.clone());}
-                    if ui.button("Удалить требование").clicked(){remove=Some(name.clone());}
-                });
-                if let Some(file)=tool.and_then(|t|t.active.as_ref().or(t.path_candidate.as_ref())){
-                    ui.small(file.display().to_string());
-                    if tool.is_some_and(|t|t.locations.iter().any(|l|l.can_probe()&&crate::tools::detection::same_path(&l.file,file))){
-                        let args=items.iter().find(|i|i.key()==*name).map(|i|i.args.clone()).unwrap_or("--version".into());
-                        if version!="*"{probe_jobs.push((file.clone(),args.clone()));}
-                        if ui.add_enabled(!blocked&&!self.queue.busy()&&!self.confirming()&&!probes.busy(),egui::Button::new("Проверить версию")).clicked(){
-                            probes.start(ui.ctx(),file.clone(),args,Some((project.clone(),index)));
+        let mut ready=0usize;
+        let mut issues=Vec::new();
+        ui.separator();
+        if requirements.is_empty(){ui.small("Требования пока не заданы. Добавьте команду или выберите комплект.");}
+        egui::ScrollArea::horizontal().id_salt("profile_requirements_horizontal").show(ui,|ui|{
+            egui::Grid::new("profile_requirements").striped(true).spacing([12.0,8.0]).show(ui,|ui|{
+                ui.strong("Инструмент");ui.strong("Требуется");ui.strong("Активная версия");ui.strong("Состояние");ui.strong("Действия");ui.end_row();
+                for(name,version)in &requirements{
+                    let tool=inventory.and_then(|i|i.tools.get(name));
+                    let (status,ok)=diagnostics::requirement_status(name,tool,version,probes);
+                    if ok{ready+=1;}
+                    ui.strong(name);
+                    ui.label(if version=="*"{"Любая"}else{version});
+                    let file=tool.and_then(|t|t.active.as_ref().or(t.path_candidate.as_ref()));
+                    if let Some(file)=file{
+                        let result=probes.results.get(file).filter(|r|r.profile_context&&r.arguments.trim()==items.iter().find(|i|i.key()==*name).map(|i|i.args.trim()).unwrap_or("--version"));
+                        presentation::version_label(ui,result).on_hover_text(file.display().to_string());
+                    }else{ui.small("—");}
+                    presentation::status(ui,status,presentation::requirement_tone(status,ok));
+                    ui.horizontal(|ui|{
+                        if ui.button("Карточка").clicked(){self.jump=Some(name.clone());}
+                        if ui.button("Изменить").clicked(){self.requirement_name=name.clone();self.requirement_version=version.clone();}
+                        if ui.button("Удалить").clicked(){remove=Some(name.clone());}
+                        if let Some(file)=file{
+                            if tool.is_some_and(|t|t.locations.iter().any(|l|l.can_probe()&&crate::tools::detection::same_path(&l.file,file))){
+                                let args=items.iter().find(|i|i.key()==*name).map(|i|i.args.clone()).unwrap_or("--version".into());
+                                probe_jobs.push((file.clone(),args.clone()));
+                                if ui.add_enabled(!blocked&&!self.queue.busy()&&!self.confirming()&&!probes.busy(),egui::Button::new("Проверить")).clicked(){
+                                    probes.start(ui.ctx(),file.clone(),args,Some((project.clone(),index)));
+                                }
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    for dep in diagnostics::dependencies(name){
+                        if inventory.is_some()&&!inventory.and_then(|i|i.tools.get(*dep)).is_some_and(|t|t.active.is_some()||t.path_candidate.is_some()){
+                            issues.push(format!("{name}: возможная зависимость {dep} недоступна."));
                         }
                     }
                 }
-                for dep in diagnostics::dependencies(name){
-                    if !inventory.and_then(|i|i.tools.get(*dep)).is_some_and(|t|t.active.is_some()||t.path_candidate.is_some()){
-                        ui.small(format!("Возможная зависимость недоступна: {dep}"));
-                    }
-                }
             });
-        }
+        });
         if let Some(name)=remove{project.profiles[index].requirements.remove(&name);}
-        if ui.add_enabled(!blocked&&!self.queue.busy()&&!self.confirming()&&!probes.busy()&&!probe_jobs.is_empty(),egui::Button::new("Проверить версии требований (доверенные файлы)")).clicked(){
-            probes.start_many(ui.ctx(),probe_jobs,Some((project.clone(),index)));
+        if !requirements.is_empty(){
+            if inventory.is_some(){ui.label(format!("Совместимость: {ready} из {}",requirements.len()));}
+            else{ui.small("Совместимость ещё не проверена.");}
         }
-        if ui.add_enabled(!blocked&&!self.queue.busy()&&!self.confirming(),egui::Button::new("Установить недостающие инструменты")).clicked(){
-            self.plan(&requirements,project,index,inventory,manager);
-        }
-        ui.separator();ui.strong("Диагностика");
+        ui.horizontal_wrapped(|ui|{
+            if presentation::action(ui,!blocked&&!self.queue.busy()&&!self.confirming()&&!probes.busy()&&!probe_jobs.is_empty(),"Проверить окружение",190.0)
+                .on_hover_text("Запускает проверку версии всех выбранных доверенных файлов.").clicked(){
+                probes.start_many(ui.ctx(),probe_jobs,Some((project.clone(),index)));
+            }
+            if presentation::action(ui,!blocked&&!self.queue.busy()&&!self.confirming(),"Установить недостающие",190.0).clicked(){
+                self.plan(&requirements,project,index,inventory,manager);
+            }
+            if presentation::action(ui,true,"Настроить PATH",190.0).clicked(){self.jump_path=true;}
+            if presentation::action(ui,applied,"Терминал профиля",190.0)
+                .on_hover_text("Примените профиль перед запуском терминала.").clicked(){
+                self.message=match crate::workspace::open_terminal(project,&project.profiles[index]){
+                    Ok(())=>"Команда терминала запущена.".into(),Err(error)=>error
+                };
+            }
+        });
+        ui.separator();
+        ui.collapsing(format!("Диагностика PATH и зависимостей ({})",inventory.map(|i|i.issues.len()).unwrap_or(0)+issues.len()),|ui|{
+        for issue in &issues{presentation::status(ui,issue,Tone::Warning);}
         if let Some(inventory)=inventory{
             if let Some(error)=&inventory.profile_error{ui.label(error);}
             for issue in &inventory.issues{ui.label(issue);}
             if inventory.issues.is_empty()&&inventory.profile_error.is_none(){ui.small("Проблемы PATH и закреплений не обнаружены.");}
         }else{ui.small("Ожидается проверка файлов.");}
+        let mut shown=BTreeSet::new();
         for item in &items{
             for package in item.packages{
+                if !shown.insert(package.id){continue;}
                 if let Some(rows)=manager.registered(package.id){
                     for row in rows.iter().filter(|r|r.available.is_some()){
                         ui.small(format!("Обновление WinGet: {} → {}",package.title,row.available.as_deref().unwrap_or("")));
@@ -352,7 +417,9 @@ impl Management {
                 }
             }
         }
-        ui.separator();ui.strong("Переносимый паспорт проекта");
+        });
+        ui.separator();
+        ui.collapsing("Переносимый паспорт проекта",|ui|{
         ui.small("TOML содержит требования; локальные PATH, закрепления, пути менеджеров и рабочие каталоги не экспортируются.");
         if ui.button("Файл в корне проекта").clicked(){
             match project.root(){Ok(root)=>self.transport=root.join("dev-workspace.toml").display().to_string(),Err(e)=>self.message=e}
@@ -387,5 +454,6 @@ impl Management {
                 self.message="Требования добавлены в черновик. Примените профиль; установки автоматически не запускаются.".into();
             }
         }
+        });
     }
 }

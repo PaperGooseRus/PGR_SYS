@@ -739,7 +739,12 @@ impl App {
     }
 
     fn tools_page(&mut self, ui: &mut egui::Ui) {
-        self.tools.show(ui, &mut self.draft, self.profile);
+        let applied = !self.dirty();
+        self.tools.show(ui, &mut self.draft, self.profile, applied);
+        if self.tools.take_path_request() {
+            self.path_page = PathPage::Profile;
+            self.tab = Tab::Path;
+        }
     }
 
     fn environments_page(&mut self, ui: &mut egui::Ui) {

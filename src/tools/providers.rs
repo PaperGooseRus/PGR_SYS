@@ -234,37 +234,78 @@ impl Operation {
     fn changes(&self) -> bool { match self { Self::Winget(_) => true, Self::Other(r) => r.action.changes() } }
 }
 
+/// Состояние одной операции; завершение отражает реальный ответ процесса.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperationState { Waiting, Running, Done, Failed, Skipped }
+
+pub(crate) struct QueueRow {
+    pub label: String,
+    pub state: OperationState,
+}
+
 #[derive(Default)]
 pub(crate) struct Queue {
     job: Option<Background<String>>,
+    pending: std::collections::VecDeque<(usize, Operation)>,
+    current: Option<usize>,
     changed: bool,
+    pub rows: Vec<QueueRow>,
     pub log: Option<Result<String,String>>,
+    transcript: String,
 }
 impl Queue {
-    pub fn busy(&self) -> bool { self.job.is_some() }
+    pub fn busy(&self) -> bool { self.job.is_some() || !self.pending.is_empty() }
     pub fn start(&mut self, ctx: &egui::Context, operations: Vec<Operation>) {
         if self.busy() || operations.is_empty() { return; }
-        self.changed = operations.iter().any(Operation::changes);
+        self.changed = false;
         self.log = None;
-        self.job = Some(Background::start(ctx, move || {
-            let mut done = BTreeSet::new();
-            let mut log = String::new();
-            for operation in operations {
-                if !done.insert(operation.key()) { continue; }
-                log.push_str(&format!("{}\n", operation.label()));
-                let result = match &operation { Operation::Winget(r) => packages::execute(r), Operation::Other(r) => r.execute() };
-                match result {
-                    Ok(text) => { log.push_str(&text); log.push('\n'); }
-                    Err(error) => return Err(format!("{log}\n{error}\nОперации остановлены; уже выполненные изменения сохранены.")),
-                }
-            }
-            Ok(log)
-        }));
+        self.transcript.clear();
+        self.rows.clear();
+        let mut seen = BTreeSet::new();
+        for operation in operations {
+            if !seen.insert(operation.key()) { continue; }
+            let idx = self.rows.len();
+            self.rows.push(QueueRow { label: operation.label(), state: OperationState::Waiting });
+            self.pending.push_back((idx, operation));
+        }
+        self.launch_next(ctx);
     }
-    pub fn poll(&mut self) -> bool {
+
+    fn launch_next(&mut self, ctx: &egui::Context) {
+        if let Some((idx, operation)) = self.pending.pop_front() {
+            self.rows[idx].state = OperationState::Running;
+            self.current = Some(idx);
+            self.changed |= operation.changes();
+            self.job = Some(Background::start(ctx, move || match &operation {
+                Operation::Winget(r) => packages::execute(r),
+                Operation::Other(r) => r.execute(),
+            }));
+        }
+    }
+
+    /// Возвращает true только после завершения изменявшей систему очереди.
+    pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         let Some(result) = self.job.as_ref().and_then(|job|job.poll()) else { return false; };
         self.job = None;
-        self.log = Some(result);
+        let Some(idx) = self.current.take() else { return false; };
+        self.transcript.push_str(&self.rows[idx].label);
+        self.transcript.push('\n');
+        match result {
+            Ok(text) => {
+                self.rows[idx].state = OperationState::Done;
+                self.transcript.push_str(&text);
+                self.transcript.push('\n');
+                if !self.pending.is_empty() { self.launch_next(ctx); return false; }
+                self.log = Some(Ok(std::mem::take(&mut self.transcript)));
+            }
+            Err(error) => {
+                self.rows[idx].state = OperationState::Failed;
+                for (waiting, _) in self.pending.drain(..) { self.rows[waiting].state = OperationState::Skipped; }
+                self.transcript.push_str(&error);
+                self.transcript.push_str("\nОперации остановлены; уже выполненные изменения сохранены.");
+                self.log = Some(Err(std::mem::take(&mut self.transcript)));
+            }
+        }
         std::mem::take(&mut self.changed)
     }
 }
@@ -277,6 +318,33 @@ mod tests {
         assert!(recipes("gcc").iter().any(|r|r.target=="mingw-w64-ucrt-x86_64-gcc"));
         assert!(recipes("conan").iter().any(|r|r.provider==Conan));
         assert!(recipes("unknown").is_empty());
+    }
+    #[test]
+    fn queue_stops_on_error_and_deduplicates() {
+        // Относительный путь гарантированно отвергается до запуска процесса.
+        // Тест не устанавливает и не удаляет программы.
+        let request = |target: &'static str| Operation::Other(Request {
+            recipe: Recipe { provider: Uv, target },
+            action: Action::Install,
+            manager: PathBuf::from("relative-manager"),
+            args: vec!["tool".into(), "install".into(), target.into()],
+            cwd: PathBuf::from("."),
+        });
+        let ctx = egui::Context::default();
+        let mut queue = Queue::default();
+        queue.start(&ctx, vec![request("first"), request("first"), request("second")]);
+        assert_eq!(queue.rows.len(), 2);
+        assert_eq!(queue.rows[0].state, OperationState::Running);
+        assert_eq!(queue.rows[1].state, OperationState::Waiting);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while queue.busy() && std::time::Instant::now() < deadline {
+            queue.poll(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!queue.busy());
+        assert_eq!(queue.rows[0].state, OperationState::Failed);
+        assert_eq!(queue.rows[1].state, OperationState::Skipped);
+        assert!(queue.log.as_ref().is_some_and(Result::is_err));
     }
     #[test]
     fn validates_versions() {
