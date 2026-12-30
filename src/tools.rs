@@ -4,3 +4,7 @@ mod detection;
 mod packages;
 mod versions;
 pub(crate) mod ui;
+mod providers;
+mod passport;
+mod diagnostics;
+mod management;

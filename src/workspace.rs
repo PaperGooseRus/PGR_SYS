@@ -96,6 +96,8 @@ pub(crate) struct Profile {
     pub variables: String,
     pub tools: String,
     pub pins: BTreeMap<String, PathBuf>,
+    pub requirements: BTreeMap<String, String>,
+    pub manager_paths: BTreeMap<String, PathBuf>,
     // Дополнительные версии, зарегистрированные вручную для данного профиля.
     pub tool_locations: BTreeMap<String, Vec<PathBuf>>,
     pub tasks: Vec<Task>,

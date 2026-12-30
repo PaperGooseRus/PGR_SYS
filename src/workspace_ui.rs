@@ -134,7 +134,7 @@ fn nav_button(ui: &mut egui::Ui, tab: Tab, active: bool) -> bool {
             .iter()
             .map(|&(x, y)| origin + egui::vec2(x, y))
             .collect();
-        ui.painter().line(points, egui::Stroke::new(1.5, color));
+        ui.painter().line(points, egui::Stroke::new(1.5_f32, color));
     }
 
     ui.painter().text(
@@ -249,7 +249,7 @@ impl App {
 
             query: "python".into(),
             path_preview: Preview::default(),
-            tools: crate::tools::ui::Page::default(),
+            tools: crate::tools::ui::Page::new(cc.storage),
 
             port_rx: None,
             port_result: None,
@@ -447,7 +447,7 @@ impl App {
 
                 if let Some(activity) = self.tools.package_activity() {
                     ui.separator();
-                    ui.label(format!("WinGet: {activity}"));
+                    ui.label(format!("Пакеты: {activity}"));
                 }
 
                 if self.dirty() {
@@ -1059,6 +1059,8 @@ impl eframe::App for App {
                 });
             }
         });
+
+        self.tools.save(frame);
 
         if self.running.is_some()
             || self.path_preview.busy()

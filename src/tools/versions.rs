@@ -75,12 +75,14 @@ fn wrapper_command(file: &Path, args: &[&str], project: Option<(&Project, usize)
 
 pub(crate) struct ProbeResult {
     pub arguments: String,
+    pub profile_context: bool,
     pub result: Result<String, String>,
 }
 
 struct Pending {
     file: PathBuf,
     arguments: String,
+    profile_context: bool,
     generation: u64,
     worker: Background<String>,
 }
@@ -90,10 +92,12 @@ pub(crate) struct Probes {
     pub results: BTreeMap<PathBuf, ProbeResult>,
     pending: Option<Pending>,
     generation: u64,
+    queue: std::collections::VecDeque<(PathBuf, String)>,
+    context: Option<(Project, usize)>,
 }
 
 impl Probes {
-    pub fn busy(&self) -> bool { self.pending.is_some() }
+    pub fn busy(&self) -> bool { self.pending.is_some() || !self.queue.is_empty() }
 
     pub fn pending_file(&self) -> Option<&Path> {
         self.pending.as_ref().map(|pending| pending.file.as_path())
@@ -102,12 +106,17 @@ impl Probes {
     pub fn start(&mut self, ctx: &egui::Context, file: PathBuf, arguments: String,
         project: Option<(Project, usize)>) {
         if self.busy() { return; }
+        self.launch(ctx, file, arguments, project);
+    }
+
+    fn launch(&mut self, ctx: &egui::Context, file: PathBuf, arguments: String, project: Option<(Project, usize)>) {
         self.results.remove(&file);
         let path = file.clone();
         let args = arguments.clone();
         self.pending = Some(Pending {
             file,
             arguments,
+            profile_context: project.as_ref().is_some_and(|(p,_)|p.root().is_ok()),
             generation: self.generation,
             worker: Background::start(ctx, move || {
                 check_version(probe_command(&path, &args,
@@ -116,17 +125,27 @@ impl Probes {
         });
     }
 
-    pub fn poll(&mut self) {
+    pub fn start_many(&mut self, ctx: &egui::Context, jobs: Vec<(PathBuf, String)>, project: Option<(Project, usize)>) {
+        if self.busy() { return; }
+        self.queue = jobs.into();
+        self.context = project;
+        if let Some((file, args)) = self.queue.pop_front() { self.launch(ctx, file, args, self.context.clone()); }
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
         let Some(result) = self.pending.as_ref().and_then(|pending| pending.worker.poll())
             else { return; };
         let Some(pending) = self.pending.take() else { return; };
         if self.generation == pending.generation {
-            self.results.insert(pending.file, ProbeResult { arguments: pending.arguments, result });
+            self.results.insert(pending.file, ProbeResult { arguments: pending.arguments, profile_context: pending.profile_context, result });
         }
+        if let Some((file, args)) = self.queue.pop_front() { self.launch(ctx, file, args, self.context.clone()); } else { self.context = None; }
     }
 
     pub fn invalidate(&mut self) {
         self.results.clear();
+        self.queue.clear();
+        self.context = None;
         // Не используем результат из старого окружения, но оставляем операцию
         // занятою до окончания, чтобы параллельно не запускать установщик.
         self.generation = self.generation.wrapping_add(1);

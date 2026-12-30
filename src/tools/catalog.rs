@@ -128,6 +128,19 @@ pub(crate) const CATALOG: &[Spec] = &[
         pkg!("kubectl", "Kubernetes.kubectl"), ""),
     tool!("Terraform", "terraform", "DevOps", "Управление инфраструктурой", "version",
         pkg!("Terraform", "Hashicorp.Terraform"), ""),
+    tool!("Pacman", "pacman", "C/C++", "Менеджер пакетов MSYS2", "--version", &[MSYS2], "Используйте pacman.exe из MSYS2/usr/bin."),
+    tool!("Scoop", "scoop", "Менеджеры пакетов", "Менеджер инструментов Windows", "--version", &[], "Требуется уже установленный Scoop."),
+    tool!("Clippy", "cargo-clippy", "Rust", "Линтер Rust", "--version", &[], "Компонент выбранного Rust toolchain."),
+    tool!("Rustfmt", "rustfmt", "Rust", "Форматирование Rust", "--version", &[], ""),
+    tool!("Ruff", "ruff", "Python", "Линтер и форматирование Python", "--version", &[], ""),
+    tool!("Pytest", "pytest", "Python", "Тестирование Python", "--version", &[], ""),
+    tool!("TypeScript", "tsc", "Web", "Компилятор TypeScript", "--version", &[], ""),
+    tool!("ESLint", "eslint", "Web", "Линтер JavaScript", "--version", &[], ""),
+    tool!("vcpkg", "vcpkg", "C/C++", "Зависимости C/C++", "version", &[], "Установка зависимостей из vcpkg.json проекта."),
+    tool!("Conan", "conan", "C/C++", "Зависимости C/C++", "--version", &[], "Conan 2: установка зависимостей из conanfile.py/txt."),
+    tool!("ARM GDB", "arm-none-eabi-gdb", "Embedded", "Отладчик ARM", "--version",
+        pkg!("Arm GNU Toolchain", "Arm.GnuArmEmbeddedToolchain"), ""),
+
 ];
 
 #[derive(Clone, PartialEq, Eq)]

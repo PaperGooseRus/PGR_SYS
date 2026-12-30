@@ -111,7 +111,6 @@ fn command() -> Result<Command, String> {
 }
 
 fn run(args: &[String]) -> Result<Output, String> {
-    use std::{io::Read, thread, time::{Duration, Instant}};
     let mut command = command()?;
     command.args(args).stdin(Stdio::null());
     let launch_error = |error: std::io::Error| {
@@ -122,8 +121,14 @@ fn run(args: &[String]) -> Result<Output, String> {
     if !matches!(args.first().map(String::as_str), Some("list" | "show")) {
         return command.output().map_err(launch_error);
     }
+    query(command)
+}
+
+/// Запросы менеджеров пакетов ограничиваются тайм-аутом; установщики не прерываются.
+pub(crate) fn query(mut command: Command) -> Result<Output, String> {
+    use std::{io::Read, thread, time::{Duration, Instant}};
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(launch_error)?;
+        .spawn().map_err(|error| format!("Не удалось запустить менеджер пакетов: {error}"))?;
     fn read_pipe(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
         thread::spawn(move || {
             let mut buffer = Vec::new();
@@ -131,8 +136,8 @@ fn run(args: &[String]) -> Result<Output, String> {
             Ok(buffer)
         })
     }
-    let stdout = read_pipe(child.stdout.take().ok_or("Не удалось получить stdout WinGet.")?);
-    let stderr = read_pipe(child.stderr.take().ok_or("Не удалось получить stderr WinGet.")?);
+    let stdout = read_pipe(child.stdout.take().ok_or("Не удалось получить stdout менеджера пакетов.")?);
+    let stderr = read_pipe(child.stderr.take().ok_or("Не удалось получить stderr менеджера пакетов.")?);
     let deadline = Instant::now() + Duration::from_secs(90);
     let status = loop {
         match child.try_wait() {
@@ -142,12 +147,12 @@ fn run(args: &[String]) -> Result<Output, String> {
                 let _ = child.kill();
                 // Не блокируем обработчик завершения запроса.
                 thread::spawn(move || { let _ = child.wait(); });
-                return Err("Истёк тайм-аут запроса WinGet (90 секунд).".into());
+                return Err("Истёк тайм-аут запроса менеджера пакетов (90 секунд).".into());
             }
             Err(error) => {
                 let _ = child.kill();
                 thread::spawn(move || { let _ = child.wait(); });
-                return Err(format!("Ошибка ожидания WinGet: {error}"));
+                return Err(format!("Ошибка ожидания менеджера пакетов: {error}"));
             }
         }
     };
@@ -156,11 +161,11 @@ fn run(args: &[String]) -> Result<Output, String> {
         thread::sleep(Duration::from_millis(20));
     }
     if !stdout.is_finished() || !stderr.is_finished() {
-        return Err("Не удалось завершить чтение вывода WinGet.".into());
+        return Err("Не удалось завершить чтение вывода менеджера пакетов.".into());
     }
-    let stdout = stdout.join().map_err(|_| "Ошибка потока stdout WinGet.")?
+    let stdout = stdout.join().map_err(|_| "Ошибка потока stdout менеджера пакетов.")?
         .map_err(|error| error.to_string())?;
-    let stderr = stderr.join().map_err(|_| "Ошибка потока stderr WinGet.")?
+    let stderr = stderr.join().map_err(|_| "Ошибка потока stderr менеджера пакетов.")?
         .map_err(|error| error.to_string())?;
     Ok(Output { status, stdout, stderr })
 }
@@ -335,7 +340,7 @@ fn versions(id: &'static str) -> Result<Vec<String>, String> {
     Ok(versions)
 }
 
-fn execute(request: &Request) -> Result<String, String> {
+pub(crate) fn execute(request: &Request) -> Result<String, String> {
     let output = run(&action_args(request)?)?;
     if output.status.success() {
         Ok(format!("{} завершена (код 0).\n{}", request.label(), output_log(&output)))

@@ -257,14 +257,15 @@ impl Draft {
 /// Считываем актуальные значения реестра для поиска установленных инструментов.
 /// Это не изменяет PATH текущего процесса и не использует черновики редактора.
 pub(crate) fn registered_path_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
-    for scope in [Scope::Machine, Scope::User] {
-        if let Ok(draft) = Draft::load(scope) {
-            dirs.extend(draft.entries.iter()
-                .filter_map(|entry| windows_directory(entry, draft.expandable()).ok()));
-        }
-    }
-    dirs
+    let (machine, user) = registered_paths_by_scope();
+    machine.into_iter().chain(user).collect()
+}
+
+pub(crate) fn registered_paths_by_scope() -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let read = |scope| Draft::load(scope).ok().map(|draft| {
+        draft.entries.iter().filter_map(|entry| windows_directory(entry, draft.expandable()).ok()).collect()
+    }).unwrap_or_default();
+    (read(Scope::Machine), read(Scope::User))
 }
 
 fn notify_windows() {

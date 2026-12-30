@@ -3,13 +3,14 @@ use crate::{
     background::Background,
     path::{layout::child, scanner::FileKind, tool_key},
     tools::{catalog::{self, Item}, detection::{self, Input, Inventory, Tool},
-        packages::{Action, Manager, Request}, versions::Probes},
+        packages::{Action, Manager, Request}, versions::Probes, management::{Management, Section}},
     workspace::Project,
 };
 use eframe::egui;
 use std::path::PathBuf;
 
 pub(crate) struct Page {
+    management: Management,
     selected: String,
     category: &'static str,
     search: String,
@@ -34,6 +35,7 @@ pub(crate) struct Page {
 impl Default for Page {
     fn default() -> Self {
         Self {
+            management: Management::default(),
             selected: "gcc".into(),
             category: "Все направления",
             search: String::new(),
@@ -58,12 +60,21 @@ impl Default for Page {
 }
 
 impl Page {
+    pub fn new(storage: Option<&dyn eframe::Storage>) -> Self {
+        Self { management: Management::new(storage), ..Self::default() }
+    }
+    pub fn save(&mut self, frame: &mut eframe::Frame) { self.management.save(frame); }
+    fn items(project: &Project, index: usize) -> Vec<Item> {
+        let p = &project.profiles[index];
+        let custom = format!("{}\n{}", p.tools, p.requirements.keys().cloned().collect::<Vec<_>>().join("\n"));
+        catalog::items(&custom)
+    }
     pub fn busy(&self) -> bool {
-        self.scan.is_some() || self.packages.busy() || self.probes.busy()
+        self.scan.is_some() || self.packages.busy() || self.probes.busy() || self.management.queue.busy()
     }
 
     pub fn package_activity(&self) -> Option<&str> {
-        self.packages.job_label()
+        if self.management.queue.busy() { Some("Операция менеджера пакетов") } else { self.packages.job_label() }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -75,7 +86,13 @@ impl Page {
                 self.inventory = Some(result);
             }
         }
-        self.probes.poll();
+        self.probes.poll(ctx);
+        if self.management.queue.poll() {
+            self.refresh_inventory();
+            self.probes.invalidate();
+            #[cfg(windows)]
+            self.packages.list(ctx, false);
+        }
         if self.packages.poll(ctx) {
             self.refresh = true;
             self.inventory = None;
@@ -89,6 +106,7 @@ impl Page {
     }
 
     fn set_selection(&mut self, item: &Item) {
+        self.management.reset_selection();
         self.selected = item.key();
         self.args.clone_from(&item.args);
         self.manual_file.clear();
@@ -108,6 +126,7 @@ impl Page {
                     || old.profile.variables != input.profile.variables
                     || old.profile.workdir != input.profile.workdir
                     || old.profile.isolated_path != input.profile.isolated_path
+                    || old.profile.pins != input.profile.pins
             }) {
                 self.probes.invalidate();
             }
@@ -162,10 +181,33 @@ impl Page {
     pub fn show(&mut self, ui: &mut egui::Ui, project: &mut Project, index: usize) {
         self.poll(ui.ctx());
         ui.heading("Инструменты разработки");
+        self.management.nav(ui);
+        self.update_inventory(ui, project, index);
+        self.management.status(ui);
+        let blocked = self.packages.busy() || self.probes.busy() || self.confirm.is_some();
+        self.management.confirmation(ui.ctx(), blocked);
+        if matches!(self.management.section, Section::Bundles | Section::Profile) {
+            let inventory = self.inventory.as_ref().and_then(|r| r.as_ref().ok());
+            egui::ScrollArea::vertical().id_salt("tool_management_pages").show(ui, |ui| {
+                match self.management.section {
+                    Section::Bundles => self.management.bundles(ui, project, index, inventory, &self.packages, blocked),
+                    Section::Profile => self.management.profile(ui, project, index, inventory, &self.packages, &mut self.probes, blocked),
+                    _ => {}
+                }
+            });
+            if let Some(name) = self.management.jump.take() {
+                self.management.section = Section::Catalog;
+                self.category = "Все направления";
+                self.search.clear();
+                if let Some(item) = Self::items(project,index).into_iter().find(|i|i.key()==name) { self.set_selection(&item); }
+            }
+            self.confirmation(ui.ctx());
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.search)
                 .desired_width(170.0).hint_text("Поиск инструментов"));
-            let items = catalog::items(&project.profiles[index].tools);
+            let items = Self::items(project, index);
             let mut categories = vec!["Все направления"];
             for item in &items {
                 if !categories.contains(&item.category) {
@@ -187,7 +229,7 @@ impl Page {
                 self.probes.invalidate();
             }
             #[cfg(windows)]
-            if ui.add_enabled(!self.packages.busy(), egui::Button::new("Обновить WinGet"))
+            if ui.add_enabled(!self.packages.busy() && !self.management.queue.busy() && !self.management.confirming(), egui::Button::new("Обновить WinGet"))
                 .on_hover_text("Запросить список пакетов, принимая соглашение источника winget.")
                 .clicked()
             {
@@ -227,10 +269,11 @@ impl Page {
             }
         }
 
-        let items = catalog::items(&project.profiles[index].tools);
+        let items = Self::items(project, index);
         let filter = self.search.trim().to_lowercase();
         let visible: Vec<_> = items.iter().filter(|item| {
-            (self.category == "Все направления" || self.category == item.category)
+            (self.management.section != Section::Installed || self.found_tool(item).is_some_and(Tool::found) || item.packages.iter().any(|p|self.packages.registered(p.id).is_some_and(|r|!r.is_empty())))
+                && (self.category == "Все направления" || self.category == item.category)
                 && (filter.is_empty()
                     || item.name.to_lowercase().contains(&filter)
                     || item.command.to_lowercase().contains(&filter)
@@ -270,6 +313,9 @@ impl Page {
                     }
                     let key = item.key();
                     let status = self.status(item);
+                    let locations = self.found_tool(item).map(|t|t.locations.iter().filter(|l|l.detected()).count()).unwrap_or(0);
+                    let update = item.packages.iter().any(|p|self.packages.registered(p.id).is_some_and(|r|r.iter().any(|r|r.available.is_some())));
+                    let status = format!("{status} · {locations} файлов{}", if update {" · обновление"} else {""});
                     if ui.selectable_label(self.selected == key, format!("{}\n{status}", item.name))
                         .on_hover_text(item.description).clicked() {
                         next = Some((**item).clone());
@@ -315,6 +361,16 @@ impl Page {
         }
         if let Some(file) = &tool.active {
             ui.label(format!("Активный при прямом запуске: {}", file.display()));
+        }
+        if let Some(file) = &tool.path_candidate {
+            ui.small(format!("Первый кандидат PATH: {}", file.display()));
+        }
+        if let Some(required) = project.profiles[index].requirements.get(&key) {
+            let (status, _) = crate::tools::diagnostics::requirement_status(&key, Some(&tool), required, &self.probes);
+            ui.label(format!("Требование профиля: {required} · {status}"));
+        }
+        if crate::tools::passport::valid_tool(&key) && ui.button("Добавить в требования профиля").clicked() {
+            project.profiles[index].requirements.entry(key.clone()).or_insert("*".into());
         }
         if let Some(error) = &tool.pin_error { ui.label(error); }
         if let Some(file) = &pin {
@@ -375,11 +431,14 @@ impl Page {
 
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_enabled(
-                            location.can_probe() && !self.probes.busy() && !self.packages.busy(),
+                            location.can_probe() && !self.probes.busy() && !self.packages.busy() && !self.management.queue.busy() && !self.management.confirming() && self.confirm.is_none(),
                             egui::Button::new("Версия"),
                         ).clicked() {
                             let context = self.probe_profile.then(|| (project.clone(), index));
                             self.probes.start(ui.ctx(), location.file.clone(), self.args.clone(), context);
+                        }
+                        if location.file.is_file() && ui.button("Открыть папку").clicked() {
+                            if let Err(error) = detection::open_containing_folder(&location.file) { self.message = error; }
                         }
                         let is_pinned = pin.as_ref().is_some_and(|file| detection::same_path(file, &location.file));
                         if ui.add_enabled(location.direct() && !is_pinned && !std::path::Path::new(&item.command).is_absolute(),
@@ -445,6 +504,9 @@ impl Page {
 
         ui.separator();
         self.package_panel(ui, item);
+        let inventory = self.inventory.as_ref().and_then(|r|r.as_ref().ok());
+        let blocked = self.packages.busy() || self.probes.busy() || self.confirm.is_some();
+        self.management.provider_panel(ui, project, index, item, inventory, blocked);
     }
 
     fn package_panel(&mut self, ui: &mut egui::Ui, item: &Item) {
@@ -490,7 +552,7 @@ impl Page {
         }
 
         ui.small("Запрос списка пакетов или версий вручную принимает соглашение источника winget.");
-        let can_manage = !self.packages.busy() && !self.probes.busy() && self.confirm.is_none();
+        let can_manage = !self.packages.busy() && !self.probes.busy() && self.confirm.is_none() && !self.management.queue.busy() && !self.management.confirming();
         if ui.add_enabled(can_manage, egui::Button::new("Проверить выбранный пакет"))
             .on_hover_text("Точный запрос пакета из источника winget.")
             .clicked()
@@ -594,7 +656,7 @@ impl Page {
                 }
                 ui.small("Не закрывайте приложение до завершения операции.");
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(self.confirm_ack && !self.packages.busy() && !self.probes.busy(),
+                    if ui.add_enabled(self.confirm_ack && !self.packages.busy() && !self.probes.busy() && !self.management.queue.busy(),
                         egui::Button::new("Подтвердить")).clicked() { accept = true; }
                     if ui.button("Отмена").clicked() { cancel = true; }
                 });

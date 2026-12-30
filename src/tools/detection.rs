@@ -48,6 +48,7 @@ impl Location {
 #[derive(Clone, Default)]
 pub(crate) struct Tool {
     pub active: Option<PathBuf>,
+    pub path_candidate: Option<PathBuf>,
     pub pin_error: Option<String>,
     pub locations: Vec<Location>,
 }
@@ -61,6 +62,7 @@ impl Tool {
 pub(crate) struct Inventory {
     pub tools: BTreeMap<String, Tool>,
     pub profile_error: Option<String>,
+    pub issues: Vec<String>,
 }
 
 struct Directory {
@@ -167,12 +169,14 @@ pub(crate) fn scan(input: &Input) -> Result<Inventory, String> {
     }
 
     let mut tools = BTreeMap::new();
-    for item in catalog::items(&profile.tools) {
+    let custom = format!("{}\n{}", profile.tools, profile.requirements.keys().cloned().collect::<Vec<_>>().join("\n"));
+    for item in catalog::items(&custom) {
         let key = item.key();
         let mut tool = Tool::default();
         let mut seen = HashSet::new();
 
         if let Ok(resolver) = &resolver {
+            tool.path_candidate = resolver.candidates(&item.command).into_iter().find(|c| !is_alias(&c.file)).map(|c| c.file);
             match resolver.resolve(&item.command) {
                 Ok(file) => {
                     tool.active = Some(file.clone());
@@ -201,10 +205,16 @@ pub(crate) fn scan(input: &Input) -> Result<Inventory, String> {
             for (file, _) in directory_candidates(&dir.dir, &item.command) {
                 add_location(&mut tool.locations, &mut seen, file, dir.source, false);
             }
+            #[cfg(windows)]
+            if key == "scoop" {
+                let script = dir.dir.join("scoop.ps1");
+                if script.is_file() { add_location(&mut tool.locations, &mut seen, script, dir.source, false); }
+            }
         }
         tools.insert(key, tool);
     }
-    Ok(Inventory { tools, profile_error: resolver.err() })
+    let issues = crate::tools::diagnostics::paths(&root, profile, &tools);
+    Ok(Inventory { tools, profile_error: resolver.err(), issues })
 }
 
 fn children(base: &Path) -> Vec<PathBuf> {
@@ -274,6 +284,8 @@ fn known_dirs() -> Vec<PathBuf> {
         dirs.push(root.join("bin"));
     }
 
+    if let Some(root) = env::var_os("VCPKG_ROOT") { dirs.push(PathBuf::from(root)); }
+    if let Some(root) = env::var_os("UV_TOOL_BIN_DIR") { dirs.push(PathBuf::from(root)); }
     if let Some(root) = env::var_os("JAVA_HOME").map(PathBuf::from) {
         dirs.push(root.join("bin"));
     }
@@ -287,6 +299,17 @@ fn known_dirs() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         dirs.extend(python_registry_dirs());
+        if let Some(base) = env::var_os("APPDATA").map(PathBuf::from) {
+            dirs.push(base.join("npm"));
+            dirs.extend(children(&base.join("uv/python")));
+        }
+        if let Some(base) = env::var_os("UV_PYTHON_INSTALL_DIR").map(PathBuf::from) {
+            dirs.extend(children(&base));
+        }
+        if let Some(base) = env::var_os("SCOOP").map(PathBuf::from) {
+            dirs.push(base.join("shims"));
+            dirs.push(base.join("apps/scoop/current/bin"));
+        }
         if let Some(base) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             dirs.push(base.join("Microsoft/WinGet/Links"));
             dirs.extend(winget_portable_dirs(&base.join("Microsoft")));
@@ -334,6 +357,8 @@ fn known_dirs() -> Vec<PathBuf> {
             dirs.push(home.join(".bun/bin"));
             dirs.push(home.join(".platformio/penv/Scripts"));
             dirs.push(home.join(".local/bin"));
+            dirs.push(home.join("scoop/shims"));
+            dirs.push(home.join("scoop/apps/scoop/current/bin"));
         }
         if let Some(root) = env::var_os("SystemDrive") {
             let root = PathBuf::from(format!("{}\\", root.to_string_lossy()));
@@ -425,4 +450,19 @@ mod tests {
         assert!(project.profiles[0].paths[0].enabled);
         assert_eq!(project.profiles[0].paths[0].directory, "sdk/bin");
     }
+}
+
+/// Открывает каталог обнаруженного файла без передачи команды оболочке.
+pub(crate) fn open_containing_folder(file: &Path) -> Result<(), String> {
+    let dir = file.parent().filter(|p|p.is_absolute()&&p.is_dir()).ok_or("Каталог не найден.")?;
+    #[cfg(windows)]
+    let mut cmd = {
+        let root=env::var_os("SystemRoot").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or("Не задан SystemRoot.")?;
+        std::process::Command::new(root.join("explorer.exe"))
+    };
+    #[cfg(target_os="macos")]
+    let mut cmd=std::process::Command::new("/usr/bin/open");
+    #[cfg(all(not(windows),not(target_os="macos")))]
+    let mut cmd=std::process::Command::new("/usr/bin/xdg-open");
+    cmd.arg(dir).spawn().map(|_|()).map_err(|e|e.to_string())
 }
