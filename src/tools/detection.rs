@@ -317,6 +317,8 @@ fn known_dirs() -> Vec<PathBuf> {
             dirs.push(base.join("Microsoft/WinGet/Links"));
             dirs.extend(winget_portable_dirs(&base.join("Microsoft")));
             dirs.push(base.join("Microsoft/WindowsApps"));
+            dirs.push(base.join("Programs/Microsoft VS Code/bin"));
+            dirs.push(base.join("Programs/Microsoft VS Code Insiders/bin"));
             for python in children(&base.join("Programs/Python")) {
                 dirs.push(python.join("Scripts"));
                 dirs.push(python);
@@ -328,7 +330,8 @@ fn known_dirs() -> Vec<PathBuf> {
             if let Some(base) = env::var_os(variable).map(PathBuf::from) {
                 for relative in ["Git/cmd", "Git/bin", "CMake/bin", "LLVM/bin",
                     "nodejs", "dotnet", "Go/bin", "WinGet/Links",
-                    "Docker/Docker/resources/bin"] {
+                    "Docker/Docker/resources/bin", "Microsoft VS Code/bin", "Microsoft VS Code Insiders/bin",
+                    "doxygen/bin", "Graphviz/bin"] {
                     dirs.push(base.join(relative));
                 }
                 dirs.extend(winget_portable_dirs(&base));

@@ -88,6 +88,7 @@ pub(crate) struct Task {
 #[serde(default)]
 pub(crate) struct Profile {
     pub name: String,
+    pub environment: crate::environments::model::Binding,
     pub workdir: String,
     pub paths: Vec<PathEntry>,
     // false сохраняет прежнее поведение и совместимость со старыми профилями.

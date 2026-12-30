@@ -2,7 +2,7 @@ use crate::{
     path::{
         layout::{action_button, editor_columns, editor_with_preview},
         scanner::{Preview, profile_directory},
-        path_key, path_rows, venv_bin, PathEntry, Resolver,
+        path_key, path_rows, PathEntry, Resolver,
     },
     workspace::{
         label, listening_ports, open_folder, open_terminal, process_tree,
@@ -203,6 +203,7 @@ pub(crate) struct App {
     query: String,
     path_preview: Preview,
     tools: crate::tools::ui::Page,
+    environments: crate::environments::ui::Page,
 
     port_rx: Option<Work<Vec<PortRow>>>,
     port_result: Option<Result<Vec<PortRow>, String>>,
@@ -250,6 +251,7 @@ impl App {
             query: "python".into(),
             path_preview: Preview::default(),
             tools: crate::tools::ui::Page::new(cc.storage),
+            environments: crate::environments::ui::Page::new(cc.storage),
 
             port_rx: None,
             port_result: None,
@@ -293,6 +295,7 @@ impl App {
 
         self.path_preview.poll();
         self.tools.poll(ctx);
+        self.environments.poll(ctx);
 
         if let Some(result) = completed(&mut self.port_rx) {
             self.port_result = Some(result);
@@ -748,61 +751,19 @@ impl App {
     }
 
     fn environments_page(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Добавить профиль").clicked() {
-            self.draft.profiles.push(Profile::named("Новый профиль"));
-            self.profile = self.draft.profiles.len() - 1;
-            self.task = 0;
-        }
-
-        let root = self.draft.root().ok();
-        let profile = &mut self.draft.profiles[self.profile];
-
-        field(ui, "Имя профиля", &mut profile.name);
-        field(
-            ui,
-            "Рабочая папка (пусто — папка проекта)",
-            &mut profile.workdir,
-        );
-        field(
-            ui,
-            "Папка Python venv, например .venv",
-            &mut profile.venv,
-        );
-
-        if let Some(root) = root {
-            if !profile.venv.trim().is_empty() {
-                let venv = root.join(profile.venv.trim());
-                let status = if venv.join("pyvenv.cfg").is_file()
-                    && venv_bin(&venv).is_dir()
-                {
-                    "Структура venv найдена"
-                } else {
-                    "Нет pyvenv.cfg или каталога bin / Scripts"
-                };
-                ui.label(format!("{status}: {}", venv.display()));
+        use crate::environments::ui::Navigate;
+        let applied = !self.dirty();
+        self.environments.show(ui, &mut self.draft, self.profile, applied, self.tools.busy());
+        match self.environments.take_navigation() {
+            Some(Navigate::Path) => { self.path_page = PathPage::Profile; self.tab = Tab::Path; }
+            Some(Navigate::Tools) => self.tab = Tab::Tools,
+            Some(Navigate::AddProfile) => {
+                self.draft.profiles.push(Profile::named("Новый профиль"));
+                self.profile = self.draft.profiles.len() - 1;
+                self.task = 0;
             }
+            None => {}
         }
-
-        ui.label("Переменные: ИМЯ=значение, по одной на строку");
-        ui.text_edit_multiline(&mut profile.variables);
-
-        ui.separator();
-        ui.heading("Терминал");
-        field(
-            ui,
-            "Программа терминала (пусто — значение по умолчанию)",
-            &mut profile.terminal,
-        );
-        field(
-            ui,
-            "Аргументы терминала, по одному на строку",
-            &mut profile.terminal_args,
-        );
-
-        ui.separator();
-        ui.heading("Порты для наблюдения");
-        ui.label("Номера TCP-портов через запятую, например 3000, 5173, 8080");
-        ui.text_edit_singleline(&mut profile.ports);
     }
 
     fn processes_page(&mut self, ui: &mut egui::Ui) {
@@ -1053,12 +1014,13 @@ impl eframe::App for App {
             if self.tab == Tab::Path {
                 self.path_page(ui, frame);
             } else if self.tab == Tab::Tools {
-                self.tools_page(ui);
+                ui.add_enabled_ui(!self.environments.busy(), |ui| self.tools_page(ui));
+            } else if self.tab == Tab::Environments {
+                self.environments_page(ui);
             } else {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     Tab::Project => self.project_page(ui),
-                    Tab::Path | Tab::Tools => unreachable!(),
-                    Tab::Environments => self.environments_page(ui),
+                    Tab::Path | Tab::Tools | Tab::Environments => unreachable!(),
                     Tab::Processes => self.processes_page(ui),
                     Tab::Ports => self.ports_page(ui),
                 });
@@ -1066,10 +1028,12 @@ impl eframe::App for App {
         });
 
         self.tools.save(frame);
+        self.environments.save(frame);
 
         if self.running.is_some()
             || self.path_preview.busy()
             || self.tools.busy()
+            || self.environments.busy()
             || self.port_rx.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));

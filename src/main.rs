@@ -1,4 +1,5 @@
 mod background;
+mod environments;
 mod tools;
 mod path;
 mod workspace;
