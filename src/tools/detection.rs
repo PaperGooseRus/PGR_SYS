@@ -9,6 +9,7 @@ use std::{collections::{BTreeMap, HashSet}, env, fs, path::{Path, PathBuf}};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Input {
+    pub project_id: String,
     pub directory: String,
     pub profile: Profile,
 }
@@ -16,6 +17,7 @@ pub(crate) struct Input {
 impl Input {
     pub fn new(project: &Project, index: usize) -> Self {
         Self {
+            project_id: project.id.clone(),
             directory: project.directory.clone(),
             profile: project.profiles[index].clone(),
         }

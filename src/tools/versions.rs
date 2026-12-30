@@ -7,6 +7,7 @@ fn probe_command(file: &Path, arguments: &str, project: Option<(&Project, usize)
     if !file.is_absolute() {
         return Err("Для проверки нужен абсолютный путь к файлу.".into());
     }
+    if let Some((project,_))=project {project.root()?;}
     let args: Vec<_> = arguments.lines().map(str::trim).filter(|arg| !arg.is_empty()).collect();
     if args.iter().any(|arg| arg.contains('\0')) {
         return Err("Аргументы содержат нулевой символ.".into());
@@ -73,13 +74,25 @@ fn wrapper_command(file: &Path, args: &[&str], project: Option<(&Project, usize)
     Ok(command)
 }
 
+#[derive(Clone,PartialEq,Eq)]
+struct Stamp { canonical: PathBuf, len:u64, changed:std::time::SystemTime }
+impl Stamp {
+    fn read(path:&Path)->Option<Self>{let canonical=path.canonicalize().ok()?;let m=std::fs::metadata(&canonical).ok()?;if !m.is_file(){return None;} Some(Self{canonical,len:m.len(),changed:m.modified().ok()?})}
+}
 pub(crate) struct ProbeResult {
+    stamp: Option<Stamp>,
+    pub time: u64,
     pub arguments: String,
     pub profile_context: bool,
     pub result: Result<String, String>,
 }
 
+#[cfg(test)]
+impl ProbeResult {
+    pub(crate) fn test_result(text:&str)->Self{Self{stamp:None,time:0,arguments:"--version".into(),profile_context:true,result:Ok(text.into())}}
+}
 struct Pending {
+    stamp: Option<Stamp>,
     file: PathBuf,
     arguments: String,
     profile_context: bool,
@@ -89,7 +102,7 @@ struct Pending {
 
 #[derive(Default)]
 pub(crate) struct Probes {
-    pub results: BTreeMap<PathBuf, ProbeResult>,
+    results: BTreeMap<PathBuf, ProbeResult>,
     pending: Option<Pending>,
     generation: u64,
     queue: std::collections::VecDeque<(PathBuf, String)>,
@@ -97,6 +110,10 @@ pub(crate) struct Probes {
 }
 
 impl Probes {
+    pub fn get(&self, file:&Path)->Option<&ProbeResult>{
+        let r=self.results.get(file)?;
+        if r.stamp.is_some() && r.stamp==Stamp::read(file){Some(r)}else{None}
+    }
     pub fn busy(&self) -> bool { self.pending.is_some() || !self.queue.is_empty() }
 
     pub fn pending_file(&self) -> Option<&Path> {
@@ -114,6 +131,7 @@ impl Probes {
         let path = file.clone();
         let args = arguments.clone();
         self.pending = Some(Pending {
+            stamp: Stamp::read(&file),
             file,
             arguments,
             profile_context: project.as_ref().is_some_and(|(p,_)|p.root().is_ok()),
@@ -136,8 +154,8 @@ impl Probes {
         let Some(result) = self.pending.as_ref().and_then(|pending| pending.worker.poll())
             else { return; };
         let Some(pending) = self.pending.take() else { return; };
-        if self.generation == pending.generation {
-            self.results.insert(pending.file, ProbeResult { arguments: pending.arguments, profile_context: pending.profile_context, result });
+        if self.generation == pending.generation && pending.stamp.is_some() && pending.stamp==Stamp::read(&pending.file) {
+            self.results.insert(pending.file, ProbeResult { stamp:pending.stamp,time:crate::environments::model::now(),arguments: pending.arguments, profile_context: pending.profile_context, result });
         }
         if let Some((file, args)) = self.queue.pop_front() { self.launch(ctx, file, args, self.context.clone()); } else { self.context = None; }
     }

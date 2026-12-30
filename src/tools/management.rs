@@ -27,8 +27,6 @@ pub(crate) struct Management {
     selected_bundle: usize,
     transport: String,
     overwrite: bool,
-    export_env: bool,
-    import_env: bool,
     imported: Option<Passport>,
     requirement_name: String,
     requirement_version: String,
@@ -49,6 +47,7 @@ impl Management {
             }
         }
     }
+    pub fn invalidate_confirmation(&mut self){self.confirmation.clear();self.ack=false;self.imported=None;self.overwrite=false;}
     pub fn reset_selection(&mut self){self.provider_index=0; self.provider_version.clear();}
     pub fn confirming(&self)->bool{!self.confirmation.is_empty()}
     pub fn nav(&mut self,ui:&mut egui::Ui){
@@ -350,7 +349,7 @@ impl Management {
                     ui.label(if version=="*"{"Любая"}else{version});
                     let file=tool.and_then(|t|t.active.as_ref().or(t.path_candidate.as_ref()));
                     if let Some(file)=file{
-                        let result=probes.results.get(file).filter(|r|r.profile_context&&r.arguments.trim()==items.iter().find(|i|i.key()==*name).map(|i|i.args.trim()).unwrap_or("--version"));
+                        let result=probes.get(file).filter(|r|r.profile_context&&r.arguments.trim()==items.iter().find(|i|i.key()==*name).map(|i|i.args.trim()).unwrap_or("--version"));
                         presentation::version_label(ui,result).on_hover_text(file.display().to_string());
                     }else{ui.small("—");}
                     presentation::status(ui,status,presentation::requirement_tone(status,ok));
@@ -425,32 +424,21 @@ impl Management {
             match project.root(){Ok(root)=>self.transport=root.join("dev-workspace.toml").display().to_string(),Err(e)=>self.message=e}
         }
         self.file_controls(ui);
-        ui.checkbox(&mut self.export_env,"Включить переменные окружения (могут содержать секреты!)");
-        ui.checkbox(&mut self.import_env,"Импортировать переменные окружения вместе с требованиями");
+        ui.small("Значения локальных переменных среды не включаются в переносимый паспорт.");
         ui.horizontal_wrapped(|ui|{
             if ui.button("Экспорт паспорта").clicked(){
                 let profile=&project.profiles[index];
-                let env=if self.export_env{passport::environment(&profile.variables)}else{Ok(Default::default())};
-                match env{
-                    Ok(environment)=>self.write(Passport{name:if profile.name.trim().is_empty(){"Профиль".into()}else{profile.name.clone()},requirements:profile.requirements.clone(),environment,..Default::default()}),
-                    Err(e)=>self.message=e
-                }
+                self.write(Passport{name:if profile.name.trim().is_empty(){"Профиль".into()}else{profile.name.clone()},requirements:profile.requirements.clone(),..Default::default()});
             }
             if ui.button("Прочитать паспорт").clicked(){self.read(false);}
         });
         if let Some(p)=self.imported.as_ref().filter(|p|!p.bundle){
-            ui.label(format!("Паспорт «{}»: {} требований, {} переменных",p.name,p.requirements.len(),p.environment.len()));
+            ui.label(format!("Паспорт «{}»: {} требований; {} устаревших переменных будет проигнорировано",p.name,p.requirements.len(),p.environment.len()));
             for(k,v)in &p.requirements{ui.monospace(format!("{k}={v}"));}
             if ui.button("Применить требования (совпадающие будут заменены)").clicked(){
                 let p=self.imported.take().unwrap();
                 let profile=&mut project.profiles[index];
                 profile.requirements.extend(p.requirements);
-                if self.import_env {
-                    match passport::environment(&profile.variables){
-                        Ok(mut env)=>{env.extend(p.environment);profile.variables=env.into_iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join("\n");},
-                        Err(e)=>{self.message=format!("Требования добавлены; переменные не изменены: {e}");return;}
-                    }
-                }
                 self.message="Требования добавлены в черновик. Примените профиль; установки автоматически не запускаются.".into();
             }
         }

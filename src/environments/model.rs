@@ -1,7 +1,7 @@
 //! Переносимая модель шаблона и локальная привязка к существующему Profile.
 use crate::{path::PathEntry, workspace::{Profile, Task}};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, path::{Component, Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Component, PathBuf}, sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
 
 pub(crate) const MAX_FILE: usize = 128 * 1024;
 pub(crate) const MAX_TOTAL: usize = 768 * 1024;
@@ -182,7 +182,7 @@ impl Template {
         parse_vars(&self.variables)?;
         for task in &self.tasks{
             if !identifier(&task.program)||task.args.len()>4096||task.name.len()>200||task.args.contains('\0')
-                ||task.args.lines().any(|a|a.contains('\\')||a.contains(":/")||a.starts_with('/')) {
+                ||!task.variables.is_empty()||(!task.workdir.is_empty()&&relative(&task.workdir).is_err())||task.args.lines().any(|a|a.contains('\\')||a.contains(":/")||a.starts_with('/')) {
                 return Err(format!("Непереносимая задача: {}",task.name));
             }
         }
@@ -244,7 +244,7 @@ impl Binding {
                 profile.variables.push_str(&format!("{k}={v}\n"));
             }else{report.push(format!("{k}: сохранена локальная переменная"));}
         }
-        for task in &template.tasks{if !profile.tasks.iter().any(|t|t.name==task.name){profile.tasks.push(task.clone());}}
+        for task in &template.tasks{if !profile.tasks.iter().any(|t|t.name==task.name){let mut copy=task.clone();copy.id=unique_id();copy.provenance=format!("{} · r{}",template.id,template.revision);profile.tasks.push(copy);}}
         let b=&mut profile.environment;
         let was_empty=b.snapshot.is_none() && b.python_exe.is_empty() && b.uv_exe.is_empty() && b.venv_target.is_empty();
         if b.venv_target.is_empty(){b.venv_target=template.python.path.clone();}

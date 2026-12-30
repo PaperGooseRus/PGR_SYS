@@ -14,11 +14,18 @@ use sysinfo::{Pid, System};
 pub(crate) const SETTINGS_KEY: &str = "projects_v1";
 pub(crate) const MIB: f64 = 1_048_576.0;
 const LOG_LIMIT: usize = 64 * 1024;
+static READ_TIMEOUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(10);
+pub(crate) fn set_read_timeout(seconds:u64){READ_TIMEOUT.store(seconds.clamp(2,120),std::sync::atomic::Ordering::Relaxed);}
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Project {
+    pub id: String,
+    pub revision: u64,
     pub name: String,
+    pub description: String,
+    pub stack: String,
+    pub last_profile: String,
     pub directory: String,
     pub profiles: Vec<Profile>,
 
@@ -36,6 +43,8 @@ pub(crate) struct Project {
 impl Project {
     pub fn new() -> Self {
         Self {
+            id: crate::environments::model::unique_id(),
+            revision: 1,
             profiles: ["Разработка", "Тесты", "Сборка"]
                 .into_iter()
                 .map(Profile::named)
@@ -47,6 +56,8 @@ impl Project {
     pub fn migrate(&mut self) {
         if self.profiles.is_empty() {
             let mut profile = Profile::named("Разработка");
+            profile.id.clear();
+            profile.tasks[0].id.clear();
             profile.paths = self.path_entries.lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
@@ -60,9 +71,17 @@ impl Project {
         }
 
         for profile in &mut self.profiles {
-            if profile.tasks.is_empty() {
-                profile.tasks.push(Task::default());
+            if profile.tasks.is_empty() { profile.tasks.push(Task::default()); }
+            for task in &mut profile.tasks { if task.name.trim().is_empty(){task.name="Новая задача".into();} }
+            if profile.port_expectations.is_empty() && !profile.ports.is_empty() {
+                let mut seen = HashSet::new();
+                profile.port_expectations = profile.ports.split(|c:char|c==','||c==';'||c.is_whitespace())
+                    .filter_map(|s| s.trim().parse::<u16>().ok())
+                    .filter(|p| *p != 0 && seen.insert(*p))
+                    .map(|port| PortExpectation { port, ..PortExpectation::default() })
+                    .collect();
             }
+            profile.ports.clear();
         }
     }
 
@@ -79,15 +98,80 @@ impl Project {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Task {
+    pub id: String,
+    pub group: String,
+    pub workdir: String,
+    pub variables: String,
+    pub empty_argument: bool,
+    pub provenance: String,
     pub name: String,
     pub program: String,
     pub args: String,
 }
 
+impl Task {
+    pub fn fresh(name: &str) -> Self {
+        Self { id: crate::environments::model::unique_id(), name: name.into(),
+            group: "Custom".into(), ..Self::default() }
+    }
+
+    pub fn argv(&self) -> Vec<String> {
+        self.args.lines().filter(|line| !line.is_empty()).map(|line| {
+            if self.empty_argument && line == "\"\"" { String::new() } else { line.to_owned() }
+        }).collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Protocol {
+    #[default]
+    Tcp,
+    Udp,
+}
+impl Protocol {
+    pub fn name(self) -> &'static str { match self { Self::Tcp => "TCP", Self::Udp => "UDP" } }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PortExpectation {
+    pub protocol: Protocol,
+    pub port: u16,
+    /// Пустая строка — любая локальная привязка. Не равнозначно 127.0.0.1.
+    pub address: String,
+    pub label: String,
+    pub task_id: String,
+    pub enabled: bool,
+}
+impl Default for PortExpectation {
+    fn default() -> Self {
+        Self { protocol: Protocol::Tcp, port: 8080, address: String::new(),
+            label: String::new(), task_id: String::new(), enabled: true }
+    }
+}
+impl PortExpectation {
+    pub fn matches(&self, row: &PortRow) -> bool {
+        self.enabled && self.port == row.address.port() && self.protocol == row.protocol &&
+            (self.address.trim().is_empty() || self.address.parse::<std::net::IpAddr>().ok() == Some(row.address.ip()) ||
+                row.address.ip().is_unspecified())
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port == 0 { return Err("Порт должен быть в диапазоне 1–65535".into()); }
+        if !self.address.trim().is_empty() && self.address.parse::<std::net::IpAddr>().is_err() {
+            return Err("Введите IPv4/IPv6 или оставьте адрес пустым (любой)".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Profile {
+    pub id: String,
+    pub revision: u64,
     pub name: String,
+    pub purpose: String,
+    pub variable_names: Vec<String>,
     pub environment: crate::environments::model::Binding,
     pub workdir: String,
     pub paths: Vec<PathEntry>,
@@ -104,18 +188,19 @@ pub(crate) struct Profile {
     pub tasks: Vec<Task>,
     pub terminal: String,
     pub terminal_args: String,
+    #[serde(skip_serializing)]
     pub ports: String,
+    pub port_expectations: Vec<PortExpectation>,
 }
 
 impl Profile {
     pub fn named(name: &str) -> Self {
         Self {
+            id: crate::environments::model::unique_id(),
+            revision: 1,
             name: name.into(),
             tools: "git\ncargo\nrustc\nrustup\npython\nnode\nnpm\ndocker\ncmake".into(),
-            tasks: vec![Task {
-                name: "Основная задача".into(),
-                ..Task::default()
-            }],
+            tasks: vec![Task::fresh("Основная задача")],
             ..Self::default()
         }
     }
@@ -147,7 +232,22 @@ pub(crate) fn profile_command(
         .args(arguments.lines().filter(|line| !line.is_empty()))
         .env("PATH", resolver.effective_path());
 
-    for (index, line) in profile.variables.lines().enumerate() {
+    add_variables(&mut command, &profile.variables)?;
+
+    if !profile.venv.trim().is_empty() {
+        let venv = root.join(profile.venv.trim());
+        if !venv.is_absolute() || !venv.join("pyvenv.cfg").is_file() || !venv_bin(&venv).is_dir() {
+            return Err(format!("Не найдено корректное Python venv: {}", venv.display()));
+        }
+        command.env("VIRTUAL_ENV", venv).env_remove("PYTHONHOME");
+    }
+
+    Ok(command)
+}
+
+/// Общая проверка переменных. Зарезервированные значения принадлежат Resolver.
+pub(crate) fn add_variables(command: &mut Command, variables: &str) -> Result<(), String> {
+    for (index, line) in variables.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -169,14 +269,20 @@ pub(crate) fn profile_command(
         command.env(name, value);
     }
 
-    if !profile.venv.trim().is_empty() {
-        let venv = root.join(profile.venv.trim());
-        if !venv.is_absolute() || !venv.join("pyvenv.cfg").is_file() || !venv_bin(&venv).is_dir() {
-            return Err(format!("Не найдено корректное Python venv: {}", venv.display()));
-        }
-        command.env("VIRTUAL_ENV", venv).env_remove("PYTHONHOME");
-    }
+    Ok(())
+}
 
+pub(crate) fn task_command(project: &Project, profile: &Profile, task: &Task) -> Result<Command, String> {
+    let mut command = profile_command(project, profile, &task.program, "")?;
+    command.args(task.argv());
+    if !task.workdir.trim().is_empty() {
+        let cwd = project.root()?.join(task.workdir.trim());
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(format!("Рабочий каталог задачи недоступен: {}", cwd.display()));
+        }
+        command.current_dir(cwd);
+    }
+    add_variables(&mut command, &task.variables)?;
     Ok(command)
 }
 
@@ -255,7 +361,7 @@ fn spawn_detached(mut command: Command) -> Result<(), String> {
 
 type Log = Arc<Mutex<Vec<u8>>>;
 
-fn capture(mut stream: impl Read + Send + 'static, log: Log) -> thread::JoinHandle<()> {
+fn capture(mut stream: impl Read + Send + 'static, log: Log, separate: Log, limit: usize) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buffer = [0_u8; 4096];
         loop {
@@ -269,8 +375,14 @@ fn capture(mut stream: impl Read + Send + 'static, log: Log) -> thread::JoinHand
                 break;
             };
             output.extend_from_slice(&buffer[..count]);
-            let excess = output.len().saturating_sub(LOG_LIMIT);
+            let excess = output.len().saturating_sub(limit);
             output.drain(..excess);
+            drop(output);
+            if let Ok(mut channel) = separate.lock() {
+                channel.extend_from_slice(&buffer[..count]);
+                let excess = channel.len().saturating_sub(limit);
+                channel.drain(..excess);
+            }
         }
     })
 }
@@ -319,13 +431,20 @@ pub(crate) struct Running {
     pub owner: String,
     pub child: Child,
     output: Log,
+    stdout: Log,
+    stderr: Log,
     readers: Vec<thread::JoinHandle<()>>,
     #[cfg(windows)]
     job: Option<Job>,
 }
 
 impl Running {
-    pub fn spawn(mut command: Command, owner: String) -> Result<Self, String> {
+    pub fn spawn(command: Command, owner: String) -> Result<Self, String> {
+        Self::spawn_with_limit(command, owner, LOG_LIMIT)
+    }
+
+    pub fn spawn_with_limit(mut command: Command, owner: String, limit: usize) -> Result<Self, String> {
+        let limit = limit.clamp(4096, 1024 * 1024);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -342,19 +461,23 @@ impl Running {
         #[cfg(windows)]
         let job = Job::assign(&child);
         let output = Arc::new(Mutex::new(Vec::new()));
+        let stdout_log = Arc::new(Mutex::new(Vec::new()));
+        let stderr_log = Arc::new(Mutex::new(Vec::new()));
         let mut readers = Vec::new();
 
         if let Some(stdout) = child.stdout.take() {
-            readers.push(capture(stdout, Arc::clone(&output)));
+            readers.push(capture(stdout, Arc::clone(&output), Arc::clone(&stdout_log), limit));
         }
         if let Some(stderr) = child.stderr.take() {
-            readers.push(capture(stderr, Arc::clone(&output)));
+            readers.push(capture(stderr, Arc::clone(&output), Arc::clone(&stderr_log), limit));
         }
 
         Ok(Self {
             owner,
             child,
             output,
+            stdout: stdout_log,
+            stderr: stderr_log,
             readers,
             #[cfg(windows)]
             job,
@@ -365,6 +488,26 @@ impl Running {
         self.output.lock()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
+    }
+
+    pub fn output_channel(&self, channel: &str) -> String {
+        let log = match channel { "stdout" => &self.stdout, "stderr" => &self.stderr, _ => &self.output };
+        log.lock().map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+    }
+
+    pub fn drained(&self) -> bool { self.readers.iter().all(|r| r.is_finished()) }
+
+    pub fn graceful_stop(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            if self.child.try_wait()?.is_some() { return Ok(()); }
+            let pid = i32::try_from(self.child.id()).ok().filter(|p| *p>1)
+                .ok_or_else(||io::Error::new(io::ErrorKind::InvalidInput,"Некорректный PID"))?;
+            if unsafe { libc::kill(-pid,libc::SIGTERM) }==0 { return Ok(()); }
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(not(unix))]
+        Err(io::Error::new(io::ErrorKind::Unsupported,"Мягкое завершение Windows без поддержки конкретного CLI недоступно."))
     }
 
     pub fn stop_label(&self) -> &'static str {
@@ -417,7 +560,7 @@ impl Running {
 
 pub(crate) fn check_version(command: Command) -> Result<String, String> {
     let mut running = Running::spawn(command, "Проверка версии".into())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(READ_TIMEOUT.load(std::sync::atomic::Ordering::Relaxed));
 
     loop {
         match running.child.try_wait().map_err(|error| error.to_string())? {
@@ -481,9 +624,12 @@ pub(crate) fn process_tree(system: &System, root: Pid) -> Vec<(Pid, usize)> {
 pub(crate) struct PortRow {
     pub address: std::net::SocketAddr,
     pub pids: Vec<u32>,
+    pub protocol: Protocol,
 }
 
-pub(crate) fn listening_ports() -> Result<Vec<PortRow>, String> {
+pub(crate) fn listening_ports() -> Result<Vec<PortRow>, String> { local_sockets(true) }
+
+pub(crate) fn local_sockets(include_udp:bool) -> Result<Vec<PortRow>, String> {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     {
         use netstat2::{
@@ -491,7 +637,7 @@ pub(crate) fn listening_ports() -> Result<Vec<PortRow>, String> {
         };
         let sockets = get_sockets_info(
             AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
-            ProtocolFlags::TCP,
+            if include_udp {ProtocolFlags::TCP | ProtocolFlags::UDP} else {ProtocolFlags::TCP},
         )
         .map_err(|error| error.to_string())?;
 
@@ -499,12 +645,16 @@ pub(crate) fn listening_ports() -> Result<Vec<PortRow>, String> {
             match socket.protocol_socket_info {
                 ProtocolSocketInfo::Tcp(tcp) if tcp.state == TcpState::Listen => Some(PortRow {
                     address: std::net::SocketAddr::new(tcp.local_addr, tcp.local_port),
-                    pids: socket.associated_pids,
+                    pids: socket.associated_pids, protocol: Protocol::Tcp,
+                }),
+                ProtocolSocketInfo::Udp(udp) => Some(PortRow {
+                    address: std::net::SocketAddr::new(udp.local_addr, udp.local_port),
+                    pids: socket.associated_pids, protocol: Protocol::Udp,
                 }),
                 _ => None,
             }
         }).collect();
-        rows.sort_by_key(|row| (row.address.port(), row.address));
+        rows.sort_by_key(|row| (row.address.port(), row.protocol.name(), row.address));
         Ok(rows)
     }
 

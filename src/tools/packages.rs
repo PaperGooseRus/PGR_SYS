@@ -132,7 +132,15 @@ pub(crate) fn query(mut command: Command) -> Result<Output, String> {
     fn read_pipe(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
         thread::spawn(move || {
             let mut buffer = Vec::new();
-            pipe.read_to_end(&mut buffer)?;
+            // Drain the pipe to avoid deadlock, retain at most 2 MiB.
+            let mut chunk=[0_u8;8192];
+            loop {
+                let read=pipe.read(&mut chunk)?;
+                if read==0{break;}
+                let keep=read.min((2_usize*1024*1024).saturating_sub(buffer.len()));
+                buffer.extend_from_slice(&chunk[..keep]);
+            }
+            if buffer.len()>=2*1024*1024{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Вывод менеджера превышает лимит 2 MiB."));}
             Ok(buffer)
         })
     }

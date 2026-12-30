@@ -1,23 +1,26 @@
 use crate::{
-    path::{
-        layout::{action_button, editor_columns, editor_with_preview},
-        scanner::{Preview, profile_directory},
-        path_key, path_rows, PathEntry, Resolver,
-    },
-    workspace::{
-        label, listening_ports, open_folder, open_terminal, process_tree,
-        profile_command, PortRow, Profile, Project, Running, Task, MIB, SETTINGS_KEY,
-    },
+    path::{layout::{action_button, editor_columns, editor_with_preview},
+        scanner::{Preview, profile_directory}, path_key, path_rows, PathEntry, Resolver},
+    runs::{self, LaunchPlan},
+    state::{self, Settings, JournalEntry},
+    workspace::{label, open_folder, open_terminal, process_tree, PortRow, Protocol,
+        Profile, Project, Task, MIB, SETTINGS_KEY},
 };
 use eframe::egui;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 use sysinfo::{Pid, ProcessesToUpdate, System};
+#[path = "workspace_screens.rs"]
+mod screens;
+#[path = "settings_screen.rs"]
+mod settings_screen;
+use screens::{Screens, SocketSnapshot, ProjectAction};
+use settings_screen::SettingsUi;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -27,16 +30,18 @@ enum Tab {
     Environments,
     Processes,
     Ports,
+    Settings,
 }
 
 impl Tab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Project,
         Self::Path,
         Self::Tools,
         Self::Environments,
         Self::Processes,
         Self::Ports,
+        Self::Settings,
     ];
 
     fn title(self) -> &'static str {
@@ -47,6 +52,7 @@ impl Tab {
             Self::Environments => "Окружения",
             Self::Processes => "Процессы",
             Self::Ports => "Порты",
+            Self::Settings => "Настройки",
         }
     }
 
@@ -76,6 +82,7 @@ impl Tab {
             Self::Processes => {
                 &[&[(1., 9.), (4., 9.), (6., 3.), (9., 13.), (11., 7.), (15., 7.)]]
             }
+            Self::Settings => &[&[(8.,1.),(15.,5.),(15.,12.),(8.,16.),(1.,12.),(1.,5.),(8.,1.)], &[(5.,8.),(8.,5.),(11.,8.),(8.,11.),(5.,8.)]],
             Self::Ports => &[
                 &[(4., 3.), (4., 9.), (12., 9.), (12., 3.)],
                 &[(3., 6.), (13., 6.)],
@@ -106,7 +113,7 @@ impl Default for PathPage {
     }
 }
 
-fn nav_button(ui: &mut egui::Ui, tab: Tab, active: bool) -> bool {
+fn nav_button(ui: &mut egui::Ui, tab: Tab, active: bool, compact: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 34.0),
         egui::Sense::click(),
@@ -137,13 +144,13 @@ fn nav_button(ui: &mut egui::Ui, tab: Tab, active: bool) -> bool {
         ui.painter().line(points, egui::Stroke::new(1.5_f32, color));
     }
 
-    ui.painter().text(
+    if !compact { ui.painter().text(
         rect.left_center() + egui::vec2(36.0, 0.0),
         egui::Align2::LEFT_CENTER,
         tab.title(),
         egui::FontId::proportional(14.0),
         color,
-    );
+    ); }
 
     response.on_hover_text(tab.title()).clicked()
 }
@@ -199,304 +206,253 @@ pub(crate) struct App {
     task: usize,
     tab: Tab,
     path_page: PathPage,
+    effective_saved: bool,
+    staged: Option<usize>,
+    pending_switch: Option<String>,
+    storage_problem: String,
+    settings: Settings,
+    settings_dirty: bool,
+    system_visuals: egui::Visuals,
+    screens: Screens,
+    settings_ui: SettingsUi,
+    journal: Vec<JournalEntry>,
+    journal_dirty: bool,
+    journal_open: bool,
+    journal_window: bool,
+    journal_filter: String,
+    last_page_status: String,
+    busy_context: Option<(String, String, String)>,
+    exit_requested: bool,
+    allow_exit: bool,
 
     query: String,
     path_preview: Preview,
     tools: crate::tools::ui::Page,
     environments: crate::environments::ui::Page,
-
-    port_rx: Option<Work<Vec<PortRow>>>,
-    port_result: Option<Result<Vec<PortRow>, String>>,
-
-    running: Option<Running>,
-    finished: Option<Running>,
+    port_rx: Option<Work<SocketSnapshot>>,
+    port_result: Option<Result<SocketSnapshot, String>>,
+    port_refresh: Instant,
+    service: runs::Service,
+    plan: Option<LaunchPlan>,
+    plan_ack: bool,
+    session_vars: BTreeMap<(String,String), Vec<(String,String)>>,
+    session_name: String,
+    session_value: String,
     system: System,
     last_sample: Instant,
-
     status: String,
-
     #[cfg(windows)]
     windows_path: crate::path::windows::Editor,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut projects: Vec<Project> = cc
-            .storage
-            .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
-            .unwrap_or_default();
-
-        if projects.is_empty() {
+        let mut errors = Vec::new();
+        let mut projects:Vec<Project> = load_state(cc.storage, SETTINGS_KEY, &mut errors);
+        let mut settings:Settings = load_state(cc.storage,state::APP_KEY,&mut errors);
+        settings.normalize();
+        let journal = load_state(cc.storage,state::JOURNAL_KEY,&mut errors);
+        let history: Vec<runs::Record> = load_state(cc.storage,state::RUNS_KEY,&mut errors);
+        let _: crate::environments::store::Library = load_state(cc.storage,crate::environments::store::KEY,&mut errors);
+        let _: Vec<crate::tools::passport::Bundle> = load_state(cc.storage,state::BUNDLES_KEY,&mut errors);
+        if cc.storage.is_none() { errors.push("Хранилище eframe недоступно.".into()); }
+        state::migrate(&mut projects);
+        let staged = if projects.is_empty() {
             projects.push(Project::new());
-        }
-
-        for project in &mut projects {
-            project.migrate();
-        }
-
-        let draft = projects[0].clone();
-        let mut system = System::new();
-        system.refresh_cpu_usage();
-        system.refresh_memory();
-
-        Self {
-            projects,
-            draft,
-            selected: 0,
-            profile: 0,
-            task: 0,
-            tab: Tab::Project,
-            path_page: PathPage::default(),
-
-            query: "python".into(),
-            path_preview: Preview::default(),
-            tools: crate::tools::ui::Page::new(cc.storage),
-            environments: crate::environments::ui::Page::new(cc.storage),
-
-            port_rx: None,
-            port_result: None,
-
-            running: None,
-            finished: None,
-            system,
-            last_sample: Instant::now(),
-
-            status: String::new(),
-
-            #[cfg(windows)]
-            windows_path: crate::path::windows::Editor::new(cc.storage),
-        }
+            Some(0)
+        } else {None};
+        let selected = projects.iter().position(|p|p.id==settings.last_project).unwrap_or(0);
+        let draft=projects[selected].clone();
+        let preferred=settings.last_profiles.get(&draft.id).unwrap_or(&draft.last_profile);
+        let profile=draft.profiles.iter().position(|p|&p.id==preferred).unwrap_or(0);
+        let mut system=System::new();
+        system.refresh_cpu_usage();system.refresh_memory();
+        let system_visuals=cc.egui_ctx.style().visuals.clone();
+        let mut app=Self{
+            projects,draft,selected,profile,task:0,tab:Tab::Project,path_page:PathPage::default(),effective_saved:false,staged,
+            pending_switch:None,storage_problem:errors.join("\n"),settings:settings.clone(),settings_dirty:false,system_visuals,
+            screens:Screens::default(),settings_ui:SettingsUi::new(settings),journal,journal_dirty:false,journal_open:false,journal_window:false,
+            journal_filter:String::new(),last_page_status:String::new(),busy_context:None,exit_requested:false,allow_exit:false,
+            query:"python".into(),path_preview:Preview::default(),tools:crate::tools::ui::Page::new(cc.storage),
+            environments:crate::environments::ui::Page::new(cc.storage),port_rx:None,port_result:None,port_refresh:Instant::now(),
+            service:runs::Service{history,..Default::default()},plan:None,plan_ack:false,session_vars:BTreeMap::new(),session_name:String::new(),session_value:String::new(),system,last_sample:Instant::now(),status:String::new(),
+            #[cfg(windows)] windows_path:crate::path::windows::Editor::new(cc.storage),
+        };
+        app.apply_visuals(&cc.egui_ctx);
+        app
     }
-
-    fn dirty(&self) -> bool {
-        self.draft != self.projects[self.selected]
+    fn read_only(&self)->bool{!self.storage_problem.is_empty()}
+    fn dirty(&self)->bool{self.draft!=self.projects[self.selected] || self.staged==Some(self.selected)&&!self.draft.name.trim().is_empty()}
+    fn applied(&self)->bool{!self.dirty()&&self.staged!=Some(self.selected)&&!self.read_only()}
+    fn saved_projects(&self)->Vec<Project>{
+        self.projects.iter().enumerate().filter(|(i,_)|Some(*i)!=self.staged).map(|(_,p)|p.clone()).collect()
     }
-
-    fn choose_project(&mut self, index: usize) {
-        self.selected = index;
-        self.draft = self.projects[index].clone();
-        self.profile = 0;
-        self.task = 0;
+    fn record(&mut self, kind:&str,result:&str,detail:&str){
+        state::record(&mut self.journal,&self.settings,&self.projects,&self.draft,self.profile,kind,result,detail);
+        self.journal_dirty=true;
     }
-
-    fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(running) = self.running.as_mut() {
-            match running.child.try_wait() {
-                Ok(Some(status)) => {
-                    self.status = format!("{}: {status}", running.owner);
-                    self.finished = self.running.take();
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    self.status = format!("Не удалось проверить статус: {error}");
+    fn choose_project(&mut self,index:usize){
+        if index>=self.projects.len(){return;}
+        self.selected=index;self.draft=self.projects[index].clone();
+        let preferred=self.settings.last_profiles.get(&self.draft.id).unwrap_or(&self.draft.last_profile);
+        self.profile=self.draft.profiles.iter().position(|p|&p.id==preferred).unwrap_or(0);
+        self.task=0;self.plan=None;self.plan_ack=false;
+        self.settings.last_project=self.draft.id.clone();self.settings_dirty=true;
+        self.screens.reset_context();
+        self.tools.invalidate();self.environments.invalidate_context();self.clear_session_input();
+    }
+    fn request_project(&mut self,index:usize){
+        if index==self.selected||index>=self.projects.len(){return;}
+        if self.dirty()||self.staged==Some(self.selected){self.pending_switch=Some(self.projects[index].id.clone());}
+        else {self.choose_project(index);}
+    }
+    fn use_profile(&mut self,index:usize){
+        if index>=self.draft.profiles.len(){return;}
+        self.profile=index;self.task=0;self.plan=None;self.plan_ack=false;
+        self.screens.reset_context();
+        self.tools.invalidate();self.environments.invalidate_context();self.clear_session_input();
+        // Навигация не изменяет ревизию и не сохраняет черновик.
+        self.settings.last_profiles.insert(self.draft.id.clone(),self.draft.profiles[index].id.clone());
+        self.settings_dirty=true;
+    }
+    fn apply_draft(&mut self,frame:&mut eframe::Frame)->bool{
+        if self.read_only(){self.status="Хранилище в режиме только чтения.".into();return false;}
+        if let Err(e)=state::validate_project(&self.draft){self.status=e;return false;}
+        if !self.draft.directory.is_empty(){
+            if let Ok(root)=PathBuf::from(&self.draft.directory).canonicalize(){
+                if self.projects.iter().enumerate().any(|(i,p)|i!=self.selected&&PathBuf::from(&p.directory).canonicalize().ok().as_ref()==Some(&root)){
+                    self.status="Этот канонический корень уже зарегистрирован.".into();return false;
                 }
             }
         }
-
+        let mut candidate=self.draft.clone();
+        candidate.last_profile=candidate.profiles.get(self.profile).map(|p|p.id.clone()).unwrap_or_default();
+        state::revision(&self.projects[self.selected],&mut candidate);
+        let mut next=self.projects.clone();next[self.selected]=candidate;
+        state::migrate(&mut next);
+        match state::save(frame,SETTINGS_KEY,&next){
+            Ok(())=>{
+                self.projects=next;self.staged=None;self.draft=self.projects[self.selected].clone();
+                self.settings.last_profiles.insert(self.draft.id.clone(),self.draft.profiles[self.profile].id.clone());self.settings_dirty=true;
+                self.plan=None;self.plan_ack=false;self.tools.invalidate();self.environments.invalidate_context();
+                self.status="Настройки переданы хранилищу и прочитаны обратно. Внешние действия не выполнялись.".into();
+                self.record("Проект","Сохранено","Черновик проекта применён.");
+                true
+            }
+            Err(e)=>{self.status=e;self.record("Проект","Ошибка","Хранилище не приняло настройки.");false}
+        }
+    }
+    fn discard_draft(&mut self){
+        if self.staged==Some(self.selected){
+            if self.projects.len()>1{
+                self.projects.remove(self.selected);self.staged=None;
+                self.choose_project(self.selected.min(self.projects.len()-1));
+            }else{
+                self.projects[0]=Project::new();self.choose_project(0);
+            }
+        }else{self.choose_project(self.selected);}
+        self.status="Черновик отменён; внешние действия не отменяются.".into();
+        self.record("Проект","Отменено","Черновик проекта сброшен.");
+    }
+    fn stage_project(&mut self,project:Project){
+        if self.staged.is_some(){let i=self.staged.unwrap_or(0);self.projects[i]=project;self.choose_project(i);}
+        else{self.projects.push(project);let i=self.projects.len()-1;self.staged=Some(i);self.choose_project(i);}
+        self.tab=Tab::Project;self.screens.project_page=0;
+        self.status="Новая запись — черновик. Укажите паспорт и примените профиль.".into();
+    }
+    fn poll(&mut self,ctx:&egui::Context,frame:&mut eframe::Frame){
+        let finished=self.service.poll(&self.projects,&self.settings);
+        for r in finished {self.journal.insert(0,JournalEntry{id:crate::environments::model::unique_id(),
+            time:crate::environments::model::now(),project:r.project_id,profile:r.profile_id,kind:"Задача".into(),
+            result:r.result,detail:format!("Run {} · код {:?}",r.id,r.code)});self.journal_dirty=true;}
+        self.journal.truncate(self.settings.journal_entries);
         self.path_preview.poll();
-        self.tools.poll(ctx);
-        self.environments.poll(ctx);
-
-        if let Some(result) = completed(&mut self.port_rx) {
-            self.port_result = Some(result);
-        }
-
-        if self.last_sample.elapsed() >= Duration::from_secs(1) {
-            self.system.refresh_cpu_usage();
-            self.system.refresh_memory();
-
-            if self.running.is_some() || self.tab == Tab::Ports {
-                self.system
-                    .refresh_processes(ProcessesToUpdate::All, true);
+        self.tools.poll(ctx);self.environments.poll(ctx);
+        let activity=self.tools.package_activity().map(|s|format!("Инструменты: {s}"))
+            .or_else(||self.environments.activity().map(|s|format!("Окружение: {s}")));
+        if let Some(activity)=activity{
+            if self.busy_context.is_none(){
+                let p=self.draft.profiles.get(self.profile).map(|x|x.id.clone()).unwrap_or_default();
+                self.busy_context=Some((self.draft.id.clone(),p,activity.clone()));
+                self.record("Фоновая операция","Выполняется",&activity);
             }
-
-            self.last_sample = Instant::now();
+        }else if let Some((project,profile,activity))=self.busy_context.take(){
+            self.journal.insert(0,JournalEntry{id:crate::environments::model::unique_id(),time:crate::environments::model::now(),
+                project,profile,kind:"Фоновая операция".into(),result:"См. итог операции".into(),detail:activity});
+            self.journal_dirty=true;
         }
-
-        #[cfg(windows)]
-        self.windows_path.tick();
+        if let Some(result)=completed(&mut self.port_rx){
+            self.port_result=Some(result);
+            self.port_refresh=Instant::now();
+        }
+        if self.screens.port_auto && self.tab==Tab::Ports && self.port_rx.is_none()&&
+            self.port_refresh.elapsed()>=Duration::from_secs(self.settings.port_seconds){
+            self.refresh_ports();
+        }
+        if self.last_sample.elapsed()>=Duration::from_secs(self.settings.metric_seconds){
+            self.system.refresh_cpu_usage();self.system.refresh_memory();
+            if !self.service.active.is_empty()||self.tab==Tab::Ports {
+                self.system.refresh_processes(ProcessesToUpdate::All,true);
+                self.service.sample(&self.system);
+            }
+            self.last_sample=Instant::now();
+        }
+        self.poll_data(ctx,frame);
+        #[cfg(windows)] self.windows_path.tick();
     }
-
-    fn top(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            egui::menu::bar(ui, |ui| {
-                ui.menu_button("Проект", |ui| {
-                    if ui
-                        .add_enabled(!self.dirty(), egui::Button::new("Новый проект"))
-                        .clicked()
-                    {
-                        self.projects.push(Project::new());
-                        self.choose_project(self.projects.len() - 1);
-                        self.tab = Tab::Project;
-                        ui.close_menu();
-                    }
-                });
-
-                ui.menu_button("Вид", |ui| {
-                    for tab in Tab::ALL {
-                        if ui
-                            .selectable_label(self.tab == tab, tab.title())
-                            .clicked()
-                        {
-                            self.tab = tab;
-                            ui.close_menu();
-                        }
-                    }
-                });
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                let dirty = self.dirty();
-                let mut next = self.selected;
-
-                ui.add_enabled_ui(!dirty, |ui| {
-                    egui::ComboBox::from_id_salt("active_project")
-                        .selected_text(label(&self.draft.name, "Проект без названия"))
-                        .show_ui(ui, |ui| {
-                            for (index, project) in self.projects.iter().enumerate() {
-                                ui.selectable_value(
-                                    &mut next,
-                                    index,
-                                    label(
-                                        &project.name,
-                                        &format!("Проект {}", index + 1),
-                                    ),
-                                );
-                            }
-                        });
-                })
-                .response
-                .on_hover_text("Сначала примените или отмените черновик проекта.");
-
-                if next != self.selected {
-                    self.choose_project(next);
-                }
-
-                let mut next_profile = self.profile;
-                egui::ComboBox::from_id_salt("active_profile")
-                    .selected_text(label(
-                        &self.draft.profiles[self.profile].name,
-                        "Профиль",
-                    ))
-                    .show_ui(ui, |ui| {
-                        for (index, profile) in self.draft.profiles.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut next_profile,
-                                index,
-                                label(&profile.name, "Профиль"),
-                            );
+    fn top(&mut self,ctx:&egui::Context,frame:&mut eframe::Frame){
+        egui::TopBottomPanel::top("context_bar").show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.label("Проект");
+                let mut next=self.selected;
+                egui::ComboBox::from_id_salt("active_project").width(175.0)
+                    .selected_text(label(&self.draft.name,"Новый проект")).show_ui(ui,|ui|{
+                        for(i,p)in self.projects.iter().enumerate(){
+                            let caption=if self.staged==Some(i){format!("{} · черновик",label(&p.name,"Новый проект"))}
+                            else{format!("{} · {}",label(&p.name,"Без названия"),p.directory)};
+                            ui.selectable_value(&mut next,i,caption);
                         }
                     });
-
-                if next_profile != self.profile {
-                    self.profile = next_profile;
-                    self.task = 0;
+                self.request_project(next);
+                ui.label("Профиль");
+                let mut next=self.profile;
+                egui::ComboBox::from_id_salt("active_profile").width(155.0)
+                    .selected_text(label(&self.draft.profiles[self.profile].name,"Профиль"))
+                    .show_ui(ui,|ui|{for(i,p)in self.draft.profiles.iter().enumerate(){ui.selectable_value(&mut next,i,&p.name);}});
+                if next!=self.profile{self.use_profile(next);}
+                let dirty=self.dirty();
+                if self.staged==Some(self.selected){ui.colored_label(egui::Color32::YELLOW,"Новая запись");}
+                else if dirty{ui.colored_label(egui::Color32::YELLOW,"Черновик");}
+                else{ui.label("Сохранено");}
+                if ui.add_enabled(dirty,egui::Button::new("Изменения")).clicked(){self.screens.show_diff=true;}
+                if ui.add_enabled((dirty||self.staged.is_some())&&!self.read_only(),egui::Button::new("Применить профиль").min_size(egui::vec2(148.,32.))).clicked(){
+                    self.apply_draft(frame);
                 }
-
-                if ui
-                    .add_enabled(dirty, egui::Button::new("Применить профиль"))
-                    .clicked()
-                {
-                    self.projects[self.selected] = self.draft.clone();
-                    self.status = if let Some(storage) = frame.storage_mut() {
-                        eframe::set_value(storage, SETTINGS_KEY, &self.projects);
-                        storage.flush();
-                        "Настройки проекта применены.".into()
-                    } else {
-                        "Настройки применены на текущий сеанс: хранилище недоступно.".into()
-                    };
-                }
-
-                if ui
-                    .add_enabled(dirty, egui::Button::new("Отменить черновик"))
-                    .clicked()
-                {
-                    self.choose_project(self.selected);
-                    self.status = "Черновик проекта отменён.".into();
-                }
+                if ui.add_enabled(dirty,egui::Button::new("Отменить черновик").min_size(egui::vec2(148.,32.))).clicked(){self.screens.project_action=Some(ProjectAction::Discard);}
             });
+            if self.read_only(){ui.colored_label(egui::Color32::YELLOW,"Только чтение: см. Настройки → Хранилище.");}
         });
     }
-
-    fn bottom(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let profile = self.projects[self.selected].profiles.get(self.profile);
-
-                ui.label(match profile {
-                    Some(profile) => format!(
-                        "Следующий запуск: {}",
-                        label(&profile.name, "Профиль")
-                    ),
-                    None => "Следующий запуск: новый профиль не применён".into(),
-                });
-
-                if let Some(running) = &self.running {
-                    ui.separator();
-                    ui.label(format!(
-                        "Работает: {} · PID {}",
-                        running.owner,
-                        running.child.id()
-                    ));
-                }
-
-                ui.separator();
-                ui.label(format!(
-                    "ПК: CPU {:.1}% · ОЗУ {:.0}/{:.0} МиБ",
-                    self.system.global_cpu_usage(),
-                    self.system.used_memory() as f64 / MIB,
-                    self.system.total_memory() as f64 / MIB,
-                ));
-
-                if let Some(activity) = self.tools.package_activity() {
-                    ui.separator();
-                    ui.label(format!("Пакеты: {activity}"));
-                }
-
-                if self.dirty() {
-                    ui.strong("Есть черновик проекта");
-                }
-
-                if !self.status.is_empty() {
-                    ui.label(&self.status);
-                }
+    fn bottom(&mut self,ctx:&egui::Context){
+        egui::TopBottomPanel::bottom("status").show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.label(if self.dirty(){"Есть изменения"}else{"Профиль"});
+                ui.label(format!("{}",label(&self.draft.profiles[self.profile].name,"Профиль")));
+                ui.separator();ui.label(format!("CPU {:.1}% · ОЗУ {:.0}/{:.0} MiB",
+                    self.system.global_cpu_usage(),self.system.used_memory() as f64/MIB,self.system.total_memory() as f64/MIB));
+                ui.separator();ui.label(format!("Задачи: {}",self.service.active.len()));
+                if let Some(s)=self.tools.package_activity(){ui.spinner();ui.label(s);}
+                if let Some(s)=self.environments.activity(){ui.spinner();ui.label(s);}
+                if !self.status.is_empty(){ui.label(&self.status);}
             });
         });
-    }
-
-    fn project_page(&mut self, ui: &mut egui::Ui) {
-        field(ui, "Название проекта", &mut self.draft.name);
-        field(
-            ui,
-            "Абсолютный путь к папке проекта",
-            &mut self.draft.directory,
-        );
-
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Открыть папку").clicked() {
-                self.status = report(
-                    open_folder(&self.draft),
-                    "Запрос на открытие папки отправлен.",
-                );
-            }
-
-            if ui
-                .add_enabled(
-                    !self.dirty(),
-                    egui::Button::new("Открыть терминал с профилем"),
-                )
-                .clicked()
-            {
-                let project = &self.projects[self.selected];
-                self.status = report(
-                    open_terminal(project, &project.profiles[self.profile]),
-                    "Команда терминала запущена.",
-                );
-            }
-
-            if ui.button("Перейти к задачам").clicked() {
-                self.tab = Tab::Processes;
-            }
+        egui::TopBottomPanel::bottom("operation_journal").show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                if ui.selectable_label(self.journal_open,"Журнал операций").clicked(){self.journal_open=!self.journal_open;}
+                if let Some(j)=self.journal.first(){ui.small(format!("{} · {}",j.kind,j.result));}
+                if ui.button("Подробно").clicked(){self.journal_window=true;}
+            });
+            if self.journal_open{self.journal_table(ui,100.0);}
         });
     }
 
@@ -609,6 +565,9 @@ impl App {
                 let count = profile.paths.len();
                 let row = selected.filter(|&row| row < count);
 
+                if action_button(ui,row.is_some_and(|row|row>0),"В начало").clicked(){
+                    if let Some(row)=row {let entry=profile.paths.remove(row);profile.paths.insert(0,entry);selected=Some(0);}
+                }
                 if action_button(ui, row.is_some_and(|row| row > 0), "Выше").clicked() {
                     if let Some(row) = row {
                         profile.paths.swap(row, row - 1);
@@ -645,8 +604,18 @@ impl App {
         let mut selected = ui.ctx().data_mut(|data| {
             data.get_temp::<Option<PathBuf>>(selection_id).flatten()
         });
+        ui.horizontal(|ui|{
+            ui.selectable_value(&mut self.effective_saved,false,"Черновик");
+            ui.selectable_value(&mut self.effective_saved,true,"Сохранённый");
+        });
         let (mut editor, mut below) = editor_with_preview(ui);
-        let root = match self.draft.root() {
+        let source=if self.effective_saved{&self.projects[self.selected]}else{&self.draft};
+        let profile_id=&self.draft.profiles[self.profile].id;
+        let Some(profile)=source.profiles.iter().find(|p|&p.id==profile_id) else{
+            editor.label("Профиль ещё не сохранён.");self.path_preview.show(&mut below,None);return;
+        };
+        if self.effective_saved&&self.staged==Some(self.selected){editor.label("Проект ещё не сохранён.");self.path_preview.show(&mut below,None);return;}
+        let root = match source.root() {
             Ok(root) => root,
             Err(error) => {
                 editor.label(error);
@@ -655,7 +624,6 @@ impl App {
             }
         };
 
-        let profile = &self.draft.profiles[self.profile];
         let rows = path_rows(&root, profile);
         if selected.as_ref().is_some_and(|directory| !rows.iter().any(|row| &row.dir == directory)) {
             selected = None;
@@ -666,7 +634,7 @@ impl App {
                 field(ui, "Что запустится?", &mut self.query);
 
                 let saved = &self.projects[self.selected];
-                if let Some(profile) = saved.profiles.get(self.profile) {
+                if let Some(profile) = saved.profiles.iter().find(|p|&p.id==profile_id) {
                     let previous = saved
                         .root()
                         .and_then(|root| Resolver::new(&root, profile))
@@ -679,7 +647,7 @@ impl App {
                 match Resolver::new(&root, profile) {
                     Ok(resolver) => {
                         let chosen = resolver.resolve(&self.query);
-                        ui.label(format!("Черновик: {}", resolved_text(chosen.clone())));
+                        ui.label(format!("{}: {}",if self.effective_saved{"Сохранённый"}else{"Черновик"},resolved_text(chosen.clone())));
 
                         for candidate in resolver.candidates(&self.query) {
                             let status = if candidate.wrapper {
@@ -742,7 +710,7 @@ impl App {
     }
 
     fn tools_page(&mut self, ui: &mut egui::Ui) {
-        let applied = !self.dirty();
+        let applied = self.applied();
         self.tools.show(ui, &mut self.draft, self.profile, applied);
         if self.tools.take_path_request() {
             self.path_page = PathPage::Profile;
@@ -752,293 +720,74 @@ impl App {
 
     fn environments_page(&mut self, ui: &mut egui::Ui) {
         use crate::environments::ui::Navigate;
-        let applied = !self.dirty();
-        self.environments.show(ui, &mut self.draft, self.profile, applied, self.tools.busy());
+        let applied = self.applied();
+        self.session_ui(ui);
+        self.environments.show(ui, &mut self.draft, self.profile, applied, self.tools.busy()||!self.service.active.is_empty());
         match self.environments.take_navigation() {
             Some(Navigate::Path) => { self.path_page = PathPage::Profile; self.tab = Tab::Path; }
             Some(Navigate::Tools) => self.tab = Tab::Tools,
+            Some(Navigate::Ports) => { self.tab=Tab::Ports; self.screens.ports_page=1; },
+            Some(Navigate::Processes) => { self.tab=Tab::Processes; self.screens.process_page=0; },
             Some(Navigate::AddProfile) => {
-                self.draft.profiles.push(Profile::named("Новый профиль"));
-                self.profile = self.draft.profiles.len() - 1;
-                self.task = 0;
+                self.tab=Tab::Project;self.screens.project_page=2;
+                self.screens.project_action=Some(ProjectAction::NewProfile);
             }
             None => {}
         }
     }
 
-    fn processes_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Задачи профиля");
-
-        let tasks = &mut self.draft.profiles[self.profile].tasks;
-        if tasks.is_empty() {
-            tasks.push(Task::default());
-        }
-
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Добавить задачу").clicked() {
-                tasks.push(Task {
-                    name: format!("Задача {}", tasks.len() + 1),
-                    ..Task::default()
-                });
-                self.task = tasks.len() - 1;
-            }
-
-            if tasks.len() > 1 && ui.button("Удалить выбранную задачу").clicked() {
-                tasks.remove(self.task.min(tasks.len() - 1));
-                self.task = self.task.min(tasks.len() - 1);
-            }
+    fn sidebar(&mut self,ctx:&egui::Context){
+        let compact=self.settings.compact||ctx.screen_rect().width()<920.;
+        egui::SidePanel::left("sidebar").resizable(!compact).default_width(if compact{46.0}else{165.0})
+            .min_width(if compact{42.0}else{132.0}).max_width(if compact{54.0}else{260.0}).show(ctx,|ui|{
+            if !compact{ui.heading("Dev Workspace");}else{ui.strong("DW");}
+            ui.separator();
+            for tab in Tab::ALL{if nav_button(ui,tab,self.tab==tab,compact){self.tab=tab;}}
         });
-
-        let mut selected_task = self.task.min(tasks.len() - 1);
-        egui::ComboBox::from_id_salt("task_selector")
-            .selected_text(label(&tasks[selected_task].name, "Задача"))
-            .show_ui(ui, |ui| {
-                for (index, task) in tasks.iter().enumerate() {
-                    ui.selectable_value(
-                        &mut selected_task,
-                        index,
-                        label(&task.name, &format!("Задача {}", index + 1)),
-                    );
-                }
-            });
-        self.task = selected_task;
-
-        let task = &mut tasks[self.task];
-        field(ui, "Название задачи", &mut task.name);
-        field(ui, "Программа", &mut task.program);
-        ui.label("Аргументы — по одному на строку");
-        ui.text_edit_multiline(&mut task.args);
-
-        let launch = !self.dirty() && self.running.is_none();
-        if ui
-            .add_enabled(launch, egui::Button::new("Запустить задачу"))
-            .clicked()
-        {
-            let project = &self.projects[self.selected];
-            let profile = &project.profiles[self.profile];
-            let task = &profile.tasks[self.task];
-
-            let command = profile_command(project, profile, &task.program, &task.args);
-            match command {
-                Ok(command) => {
-                    let owner = label(&task.name, &task.program);
-                    match Running::spawn(command, owner) {
-                        Ok(running) => {
-                            self.running = Some(running);
-                            self.finished = None;
-                            self.status = "Задача запущена.".into();
-                        }
-                        Err(error) => self.status = error,
-                    }
-                }
-                Err(error) => self.status = error,
-            }
-        }
-
-        if self.dirty() {
-            ui.small("Сначала примените изменения проекта, чтобы запускать сохранённую задачу.");
-        }
-
-        if let Some(running) = self.running.as_mut() {
-            ui.separator();
-            ui.heading("Активный процесс");
-            ui.label(format!("{} · PID {}", running.owner, running.child.id()));
-
-            if ui.button(running.stop_label()).clicked() {
-                self.status = match running.stop() {
-                    Ok(()) => "Запрошено прерывание процесса.".into(),
-                    Err(error) => format!("Не удалось прервать процесс: {error}"),
-                };
-            }
-
-            ui.label("Вывод stdout и stderr:");
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    ui.monospace(running.output());
-                });
-
-            if let Ok(root_pid) = usize::try_from(running.child.id()) {
-                let pid = Pid::from_u32(root_pid as u32);
-                ui.separator();
-                ui.label("Дерево процессов:");
-
-                for (pid, depth) in process_tree(&self.system, pid) {
-                    if let Some(process) = self.system.process(pid) {
-                        ui.label(format!(
-                            "{}{} · PID {} · ОЗУ {:.1} МиБ",
-                            "  ".repeat(depth),
-                            process.name().to_string_lossy(),
-                            pid,
-                            process.memory() as f64 / MIB,
-                        ));
-                    }
-                }
-            }
-        } else if let Some(finished) = self.finished.as_ref() {
-            ui.separator();
-            ui.heading("Последний процесс");
-            ui.label(format!(
-                "{} · PID {}",
-                finished.owner,
-                finished.child.id()
-            ));
-            ui.label("Последний вывод:");
-            egui::ScrollArea::vertical()
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    ui.monospace(finished.output());
-                });
-        } else {
-            ui.separator();
-            ui.label("Запущенных задач нет.");
-        }
-    }
-
-    fn ports_page(&mut self, ui: &mut egui::Ui) {
-        let configured = self.projects[self.selected].profiles[self.profile]
-            .ports
-            .split(',')
-            .filter_map(|part| part.trim().parse::<u16>().ok())
-            .collect::<HashSet<_>>();
-
-        ui.heading("TCP-порты");
-        ui.label("Просмотр выполняется для текущего пользователя ОС.");
-
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.port_rx.is_none(), egui::Button::new("Обновить список"))
-                .clicked()
-            {
-                self.port_result = None;
-                self.port_rx = Some(background(listening_ports));
-            }
-
-            if self.port_rx.is_some() {
-                ui.spinner();
-                ui.label("Получение списка портов…");
-            }
-        });
-
-        if self.dirty() {
-            ui.small("Показаны настройки сохранённого профиля; черновик ещё не применён.");
-        }
-
-        let Some(result) = &self.port_result else {
-            ui.label("Нажмите «Обновить список», чтобы получить текущий список TCP-портов.");
-            return;
-        };
-
-        let rows = match result {
-            Ok(rows) => rows,
-            Err(error) => {
-                ui.label(format!("Не удалось получить список портов: {error}"));
-                return;
-            }
-        };
-
-        if rows.is_empty() {
-            ui.label("Открытых TCP-портов для прослушивания не найдено.");
-            return;
-        }
-
-        egui::Grid::new("ports_grid")
-            .striped(true)
-            .show(ui, |ui| {
-                ui.strong("Адрес");
-                ui.strong("Порт");
-                ui.strong("PID");
-                ui.strong("Отметка профиля");
-                ui.end_row();
-
-                for row in rows {
-                    ui.monospace(row.address.ip().to_string());
-                    ui.monospace(row.address.port().to_string());
-                    ui.label(if row.pids.is_empty() {
-                        "не определён".into()
-                    } else {
-                        row.pids
-                            .iter()
-                            .map(u32::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    });
-                    ui.label(if configured.contains(&row.address.port()) {
-                        "указан в профиле"
-                    } else {
-                        ""
-                    });
-                    ui.end_row();
-                }
-            });
-
-        ui.small(
-            "Список портов — снимок на момент обновления. Он сам по себе не определяет, какое приложение открыло порт.",
-        );
-    }
-
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("sidebar")
-            .resizable(false)
-            .default_width(184.0)
-            .show(ctx, |ui| {
-                ui.heading("Dev Workspace");
-                ui.separator();
-
-                for tab in Tab::ALL {
-                    if nav_button(ui, tab, self.tab == tab) {
-                        self.tab = tab;
-                    }
-                }
-
-                ui.with_layout(
-                    egui::Layout::bottom_up(egui::Align::LEFT),
-                    |ui| {
-                        ui.separator();
-                        ui.small("Настройки применяются отдельно от черновика.");
-                    },
-                );
-            });
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.poll(ctx);
-        self.top(ctx, frame);
-        self.sidebar(ctx);
-        self.bottom(ctx);
+fn load_state<T:serde::de::DeserializeOwned+Default>(storage:Option<&dyn eframe::Storage>,key:&str,errors:&mut Vec<String>)->T{
+    match state::load(storage,key){Ok(v)=>v,Err(e)=>{errors.push(e);T::default()}}
+}
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if self.tab == Tab::Path {
-                self.path_page(ui, frame);
-            } else if self.tab == Tab::Tools {
-                ui.add_enabled_ui(!self.environments.busy(), |ui| self.tools_page(ui));
-            } else if self.tab == Tab::Environments {
-                self.environments_page(ui);
-            } else {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    Tab::Project => self.project_page(ui),
-                    Tab::Path | Tab::Tools | Tab::Environments => unreachable!(),
-                    Tab::Processes => self.processes_page(ui),
-                    Tab::Ports => self.ports_page(ui),
-                });
+impl eframe::App for App{
+    fn update(&mut self,ctx:&egui::Context,frame:&mut eframe::Frame){
+        self.poll(ctx,frame);
+        if ctx.input(|i|i.viewport().close_requested())&&!self.allow_exit{
+            if self.dirty()||!self.service.active.is_empty()||self.tools.busy()||self.environments.busy()||self.settings_ui.job.is_some(){
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_requested=true;
+            }
+        }
+        self.top(ctx,frame);self.sidebar(ctx);self.bottom(ctx);
+        egui::CentralPanel::default().show(ctx,|ui|{
+            match self.tab{
+                Tab::Path=>{ui.add_enabled_ui(!self.read_only(),|ui|self.path_page(ui,frame));}
+                Tab::Tools=>{ui.add_enabled_ui(!self.read_only()&&!self.environments.busy()&&self.service.active.is_empty(),|ui|self.tools_page(ui));}
+                Tab::Environments=>{ui.add_enabled_ui(!self.read_only(),|ui|self.environments_page(ui));}
+                Tab::Project=>self.project_page(ui,frame),
+                Tab::Processes=>self.processes_page(ui),
+                Tab::Ports=>self.ports_page(ui),
+                Tab::Settings=>self.settings_page(ui,frame),
             }
         });
-
-        self.tools.save(frame);
-        self.environments.save(frame);
-
-        if self.running.is_some()
-            || self.path_preview.busy()
-            || self.tools.busy()
-            || self.environments.busy()
-            || self.port_rx.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else {
-            ctx.request_repaint_after(Duration::from_secs(1));
+        self.show_project_dialogs(ctx,frame);
+        self.show_launch_dialog(ctx);
+        self.show_data_dialogs(ctx,frame);
+        self.show_journal(ctx);
+        if !self.read_only(){
+            self.tools.save(frame);self.environments.save(frame);
+            if self.service.changed{
+                // Не хранить машинный неподтверждённый PID как активный после рестарта.
+                let snapshot=self.service.snapshot();
+                if state::save(frame,state::RUNS_KEY,&snapshot).is_ok(){self.service.changed=false;}
+            }
+            if self.journal_dirty&&state::save(frame,state::JOURNAL_KEY,&self.journal).is_ok(){self.journal_dirty=false;}
+            if self.settings_dirty&&state::save(frame,state::APP_KEY,&self.settings).is_ok(){self.settings_dirty=false;}
         }
+        if !self.service.active.is_empty()||self.path_preview.busy()||self.tools.busy()||self.environments.busy()||self.port_rx.is_some()||self.settings_ui.job.is_some(){
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }else{ctx.request_repaint_after(Duration::from_secs(1));}
     }
 }

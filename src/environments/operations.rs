@@ -121,7 +121,7 @@ pub(crate) fn code(root:&Path,cli:&str,profile:&str,action:CodeAction,extension:
 }
 pub(crate) fn scan(project:&Project,index:usize)->Result<detection::Inventory,String>{detection::scan(&detection::Input::new(project,index))}
 pub(crate) fn task(project:&Project,index:usize,task:&Task)->Result<String,String>{
-    run(workspace::profile_command(project,&project.profiles[index],&task.program,&task.args)?,false)
+    run(workspace::task_command(project,&project.profiles[index],task)?,false)
 }
 pub(crate) fn check_tools(project:&Project,index:usize,requirements:std::collections::BTreeMap<String,String>)->Result<String,String>{
     let mut lines=Vec::new();
@@ -148,5 +148,5 @@ pub(crate) fn quality_task(project:&Project,index:usize,source:&str,command:&str
         _=>return Err("Неизвестная проверка.".into()),
     };
     if p.to_string_lossy().contains(['\r','\n']){return Err("Недопустимый путь.".into());}
-    task(project,index,&Task{name:command.into(),program:command.into(),args})
+    task(project,index,&Task{name:command.into(),program:command.into(),args,..Task::default()})
 }

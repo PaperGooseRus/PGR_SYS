@@ -14,7 +14,7 @@ fn list(values:impl IntoIterator<Item=String>)->String{format!("[{}]",values.int
 fn sh(s:&str)->String{format!("'{}'",s.replace('\'',"'\"'\"'"))}
 fn lines(s:&str)->impl Iterator<Item=&str>{s.lines().map(str::trim).filter(|l|!l.is_empty())}
 fn ext(id:&str)->Extension{Extension{id:id.into(),version:String::new(),required:true}}
-fn task(name:&str,command:&str,args:Vec<String>)->Task{Task{name:name.into(),program:command.into(),args:args.join("\n")}}
+fn task(name:&str,command:&str,args:Vec<String>)->Task{Task{name:name.into(),program:command.into(),args:args.join("\n"), ..Task::default()}}
 fn strings(s:&[&str])->Vec<String>{s.iter().map(|v|(*v).into()).collect()}
 
 pub(crate) fn builtins()->Vec<Template>{

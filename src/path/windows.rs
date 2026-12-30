@@ -8,9 +8,10 @@ use argon2::{
 };
 use eframe::egui;
 use rand_core::OsRng;
+use serde::{Deserialize,Serialize};
 use std::{
     io,
-    path::Path,
+    path::{Path,PathBuf},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -28,7 +29,7 @@ use zeroize::Zeroize;
 const PASSWORD_KEY: &str = "windows_path_password_v1";
 const UNLOCK_TIME: Duration = Duration::from_secs(300);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Scope {
     User,
     Machine,
@@ -181,6 +182,43 @@ fn validate_entry(entry: &str, expandable: bool) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct RawValue { expandable:bool, bytes:Vec<u8> }
+impl RawValue {
+    fn from_raw(v:&RegValue)->Self{Self{expandable:v.vtype==REG_EXPAND_SZ,bytes:v.bytes.clone()}}
+    fn into_raw(self)->RegValue{RegValue { vtype: if self.expandable { REG_EXPAND_SZ } else { REG_SZ }, bytes:self.bytes }}
+}
+#[derive(Clone,Serialize,Deserialize)]
+struct RegistryBackup {schema:u32,scope:Scope,time:u64,before:Option<RawValue>,after:Option<RawValue>}
+fn write_backup(scope:Scope,before:Option<&RegValue>,after:Option<&RegValue>)->Result<PathBuf,String>{
+    let base=std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p|p.is_absolute()).ok_or("Не задан LOCALAPPDATA; запись PATH отменена.")?;
+    let dir=base.join("DevWorkspace").join("registry-backups");
+    std::fs::create_dir_all(&dir).map_err(|e|e.to_string())?;
+    let path=dir.join(format!("path-{}.ron",crate::environments::model::unique_id()));
+    let record=RegistryBackup{schema:1,scope,time:crate::environments::model::now(),before:before.map(RawValue::from_raw),after:after.map(RawValue::from_raw)};
+    crate::state::write_manifest(&path,&record)?;
+    Ok(path)
+}
+fn restore_backup(scope:Scope,backup:&RegistryBackup)->Result<PathBuf,String>{
+    if backup.schema!=1 || backup.scope!=scope{return Err("Резервная копия относится к другой области PATH или версии схемы.".into());}
+    let before=backup.before.clone().map(RawValue::into_raw);
+    let after=backup.after.clone().map(RawValue::into_raw);
+    if let Some(v)=&before{decode(v)?;} if let Some(v)=&after{decode(v)?;}
+    if scope==Scope::Machine && before.as_ref().and_then(|v|decode(v).ok()).is_none_or(|v|v.split(';').all(|s|s.trim().is_empty())){return Err("Пустой системный PATH восстанавливать запрещено.".into());}
+    let current=scope.read().map_err(|e|e.to_string())?;
+    if !same_value(current.as_ref(),after.as_ref()){return Err("Текущее значение отличается от записи в резервной копии. Восстановление отменено.".into());}
+    let saved=write_backup(scope,current.as_ref(),before.as_ref())?;
+    let key=scope.open_for_write().map_err(|e|e.to_string())?;
+    let recheck=read_value(&key).map_err(|e|e.to_string())?;
+    if !same_value(recheck.as_ref(),current.as_ref()){return Err("PATH изменился; восстановление отменено.".into());}
+    match &before {
+        Some(v)=>key.set_raw_value("Path",v).map_err(|e|e.to_string())?,
+        None=>if recheck.is_some(){key.delete_value("Path").map_err(|e|e.to_string())?;},
+    }
+    let final_value=read_value(&key).map_err(|e|e.to_string())?;
+    if !same_value(final_value.as_ref(),before.as_ref()){return Err(format!("Результат не подтверждён. Копия: {}",saved.display()));}
+    notify_windows();Ok(saved)
+}
 struct Draft {
     snapshot: Option<RegValue>,
     original: Vec<String>,
@@ -215,7 +253,7 @@ impl Draft {
         Ok(())
     }
 
-    fn write(&mut self, scope: Scope) -> Result<(), String> {
+    fn write(&mut self, scope: Scope) -> Result<PathBuf, String> {
         let io_error = |error: io::Error| {
             if error.kind() == io::ErrorKind::PermissionDenied {
                 format!("Windows не разрешила запись: {}.", scope.title())
@@ -229,11 +267,10 @@ impl Draft {
             return Err("Пустой системный PATH не будет записан.".into());
         }
         if same_value(self.snapshot.as_ref(), None) && text.is_empty() {
-            return Ok(());
+            return Err("Нет изменений для записи.".into());
         }
 
-        let key = scope.open_for_write().map_err(io_error)?;
-        let current = read_value(&key).map_err(io_error)?;
+        let current = scope.read().map_err(io_error)?;
         if !same_value(self.snapshot.as_ref(), current.as_ref()) {
             return Err("PATH изменился вне приложения. Скопируйте нужные записи и перечитайте значение.".into());
         }
@@ -246,11 +283,17 @@ impl Draft {
                 .flat_map(u16::to_le_bytes)
                 .collect(),
         };
-        key.set_raw_value("Path", &value).map_err(io_error)?;
+        let backup=write_backup(scope,current.as_ref(),Some(&value))?;
+        let key=scope.open_for_write().map_err(io_error)?;
+        let check=read_value(&key).map_err(io_error)?;
+        if !same_value(current.as_ref(),check.as_ref()){return Err("PATH изменился после резервирования; запись отменена.".into());}
+        key.set_raw_value("Path", &value).map_err(|e|format!("{}; копия: {}",io_error(e),backup.display()))?;
+        let check=read_value(&key).map_err(|e|format!("Не удалось подтвердить запись: {e}; копия: {}",backup.display()))?;
+        if !same_value(Some(&value),check.as_ref()){return Err(format!("Запись не подтверждена; копия: {}",backup.display()));}
         self.snapshot = Some(value);
         self.original.clone_from(&self.entries);
         notify_windows();
-        Ok(())
+        Ok(backup)
     }
 }
 
@@ -301,6 +344,11 @@ pub(crate) struct Editor {
     password: String,
     confirmation: String,
     new_entry: String,
+    backup_path:String,
+    restore:Option<RegistryBackup>,
+    old_password:String,
+    next_password:String,
+    next_repeat:String,
     confirm_machine: bool,
     message: String,
 }
@@ -315,6 +363,8 @@ impl Editor {
             password: String::new(),
             confirmation: String::new(),
             new_entry: String::new(),
+            backup_path:String::new(),restore:None,
+            old_password:String::new(),next_password:String::new(),next_repeat:String::new(),
             confirm_machine: false,
             message: String::new(),
         }
@@ -330,6 +380,8 @@ impl Editor {
         self.password.zeroize();
         self.confirmation.zeroize();
         self.new_entry.clear();
+        self.restore=None;
+        self.old_password.zeroize();self.next_password.zeroize();self.next_repeat.zeroize();
     }
 
     pub fn tick(&mut self) {
@@ -366,6 +418,7 @@ impl Editor {
 
             storage.set_string(PASSWORD_KEY, encoded.clone());
             storage.flush();
+            if storage.get_string(PASSWORD_KEY).as_deref()!=Some(encoded.as_str()){return Err("Хранилище не подтвердило пароль.".into());}
             self.verifier = Some(encoded);
         }
 
@@ -373,13 +426,13 @@ impl Editor {
         Ok(())
     }
 
-    fn commit(&mut self) -> Result<(), String> {
+    fn commit(&mut self) -> Result<PathBuf, String> {
         if !self.unlocked() {
             self.lock();
             return Err("Срок разблокировки истёк.".into());
         }
-        if self.scope == Scope::Machine && !self.confirm_machine {
-            return Err("Подтвердите запись системного PATH.".into());
+        if !self.confirm_machine {
+            return Err("Подтвердите запись выбранного PATH.".into());
         }
 
         let draft = self.drafts[self.scope.index()]
@@ -390,9 +443,10 @@ impl Editor {
             return Err("Нет изменений для записи.".into());
         }
 
-        draft.write(self.scope)?;
+        let backup=draft.write(self.scope)?;
+        self.backup_path=backup.display().to_string();
         self.lock();
-        Ok(())
+        Ok(backup)
     }
 
     pub fn show(
@@ -461,6 +515,7 @@ impl Editor {
 
     fn select_scope(&mut self, scope: Scope) {
         if self.scope != scope {
+            self.lock();
             self.scope = scope;
             self.new_entry.clear();
             self.confirm_machine = false;
@@ -580,6 +635,9 @@ impl Editor {
         let unlocked = self.unlocked();
         let mut edit = None;
 
+        if action_button(ui, unlocked && row.is_some_and(|row| row > 0), "В начало").clicked(){
+            if let Some(row)=row {edit=Some(Edit::Move(row,0));}
+        }
         if action_button(ui, unlocked && row.is_some_and(|row| row > 0), "Выше").clicked() {
             if let Some(row) = row {
                 edit = Some(Edit::Move(row, row - 1));
@@ -624,7 +682,7 @@ impl Editor {
                 if let Some(Ok(draft)) = self.drafts[index].as_mut() {
                     match edit {
                         Edit::Move(from, to) => {
-                            draft.entries.swap(from, to);
+                            let item=draft.entries.remove(from);draft.entries.insert(to,item);
                             *selected = Some(to);
                         }
                         Edit::Delete(row) => {
@@ -650,6 +708,19 @@ impl Editor {
                     .desired_width(f32::INFINITY)
                     .hint_text(r"C:\Dev\bin"),
             );
+            if action_button(ui, row.is_some(), "Загрузить для правки").clicked(){
+                if let Some(Ok(draft))=&self.drafts[index]{if let Some(row)=row{self.new_entry=draft.entries[row].clone();}}
+            }
+            if action_button(ui,row.is_some()&&!self.new_entry.trim().is_empty(),"Заменить запись").clicked(){
+                if self.unlocked(){
+                    if let (Some(row),Some(Ok(draft)))=(row,self.drafts[index].as_mut()){
+                        let value=self.new_entry.trim();
+                        if let Err(e)=validate_entry(value,draft.expandable()){self.message=e;}
+                        else if draft.entries.iter().enumerate().any(|(i,x)|i!=row&&x.eq_ignore_ascii_case(value)){self.message="Такая запись уже есть.".into();}
+                        else {draft.entries[row]=value.into();self.confirm_machine=false;self.message="Черновик изменён.".into();}
+                    }
+                }
+            }
             if action_button(ui, !self.new_entry.trim().is_empty(), "Добавить каталог").clicked() {
                 if !self.unlocked() {
                     self.lock();
@@ -674,21 +745,24 @@ impl Editor {
         );
         let unlocked = self.unlocked();
 
-        if scope == Scope::Machine && dirty {
+        if dirty {
+            if let Some(Ok(draft))=&self.drafts[index] {
+                egui::CollapsingHeader::new("До / после").show(ui,|ui|{ui.small("Исходное значение");ui.monospace(draft.original.join(";"));ui.small("Предлагаемое значение");ui.monospace(draft.entries.join(";"));});
+            }
             ui.small("Используйте только доверенные каталоги.");
             ui.add_enabled(
                 unlocked,
-                egui::Checkbox::new(&mut self.confirm_machine, "Подтверждаю запись системного PATH"),
+                egui::Checkbox::new(&mut self.confirm_machine, "Подтверждаю запись выбранного PATH"),
             );
         }
 
         if action_button(
             ui,
-            unlocked && dirty && (scope == Scope::User || self.confirm_machine),
+            unlocked && dirty && self.confirm_machine,
             "Записать в Windows",
         ).clicked() {
             self.message = match self.commit() {
-                Ok(()) => format!("{} записан. Редактор заблокирован.", scope.title()),
+                Ok(path) => format!("{} записан. Копия: {}. Редактор заблокирован.", scope.title(),path.display()),
                 Err(error) => error,
             };
         }
@@ -729,12 +803,64 @@ impl Editor {
         }
 
         ui.small("Пароль защищает только этот редактор. Права Windows действуют отдельно.");
+        ui.separator();ui.strong("Восстановление из резервной копии");
+        if ui.add(egui::TextEdit::singleline(&mut self.backup_path).hint_text("Абсолютный путь к копии .ron").desired_width(f32::INFINITY)).changed(){self.restore=None;self.confirm_machine=false;}
+        if action_button(ui, self.unlocked()&&!dirty&&!self.backup_path.is_empty(),"Предпросмотр копии").clicked(){
+            match crate::state::read_manifest::<RegistryBackup>(Path::new(&self.backup_path)){
+                Ok(b) if b.schema==1&&b.scope==scope=>{self.restore=Some(b);self.confirm_machine=false;},
+                Ok(_)=>self.message="Несовместимая область или схема.".into(),Err(e)=>self.message=e
+            }
+        }
+        if let Some(b)=&self.restore {
+            let describe=|v:&Option<RawValue>|v.clone().map(|r|decode(&r.into_raw()).unwrap_or_else(|e|e)).unwrap_or_else(||"(значение отсутствует)".into());
+            ui.small("Ожидаемое текущее значение");ui.monospace(describe(&b.after));
+            ui.small("Восстанавливаемое значение");ui.monospace(describe(&b.before));
+            ui.checkbox(&mut self.confirm_machine,"Подтверждаю восстановление этих данных");
+        }
+        if action_button(ui,self.unlocked()&&!dirty&&self.restore.is_some()&&self.confirm_machine,"Восстановить PATH").clicked(){
+            if let Some(b)=self.restore.take(){
+                match restore_backup(scope,&b){Ok(path)=>{self.drafts[index]=Some(Draft::load(scope));*selected=None;self.lock();self.message=format!("Восстановлено; копия до восстановления: {}",path.display());},Err(e)=>self.message=e}
+            }
+        }
+    }
+
+    pub(crate) fn security_ui(&mut self,ui:&mut egui::Ui,frame:&mut eframe::Frame){
+        ui.separator();ui.strong("Защита Windows PATH");
+        ui.label(if self.verifier.is_some(){"Пароль установлен"}else{"Пароль ещё не задан. Настройте его во вкладке PATH."});
+        if ui.button("Заблокировать редактор").clicked(){self.lock();}
+        if self.verifier.is_some(){
+            ui.add(egui::TextEdit::singleline(&mut self.old_password).password(true).hint_text("Старый пароль"));
+            ui.add(egui::TextEdit::singleline(&mut self.next_password).password(true).hint_text("Новый пароль"));
+            ui.add(egui::TextEdit::singleline(&mut self.next_repeat).password(true).hint_text("Повтор нового пароля"));
+            if ui.button("Изменить пароль").clicked(){
+                let result=(||->Result<(),String>{
+                    let hash=PasswordHash::new(self.verifier.as_deref().ok_or("Пароль не задан.")?).map_err(|_|"Невозможно прочитать настройки защиты.")?;
+                    Argon2::default().verify_password(self.old_password.as_bytes(),&hash).map_err(|_|"Неверный старый пароль.")?;
+                    if self.next_password.chars().count()<12||self.next_password.len()>256||self.next_password!=self.next_repeat{return Err("Новый пароль должен содержать не менее 12 символов, не больше 256 байт и совпадать с повтором.".into());}
+                    let salt=SaltString::generate(&mut OsRng);
+                    let encoded=Argon2::default().hash_password(self.next_password.as_bytes(),&salt).map_err(|_|"Не удалось создать пароль.")?.to_string();
+                    let storage=frame.storage_mut().ok_or("Хранилище недоступно.")?;
+                    storage.set_string(PASSWORD_KEY,encoded.clone());storage.flush();
+                    if storage.get_string(PASSWORD_KEY).as_deref()!=Some(encoded.as_str()){return Err("Не удалось подтвердить сохранение пароля.".into());}
+                    self.verifier=Some(encoded);Ok(())
+                })();
+                self.lock();self.message=result.map(|_|"Пароль изменён.".into()).unwrap_or_else(|e|e);
+            }
+        }
+        ui.small(&self.message);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_preserves_raw_type_and_bytes() {
+        let v = RegValue{ vtype: REG_EXPAND_SZ, bytes:vec![65,0,0,0,0,0] };
+        let round=RawValue::from_raw(&v).into_raw();
+        assert!(same_value(Some(&v),Some(&round)));
+    }
 
     #[test]
     fn preserves_original_delimiters_and_empty_entries() {

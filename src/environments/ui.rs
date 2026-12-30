@@ -9,13 +9,13 @@ enum Section{Profiles,Templates,Virtual,Code,History}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Detail{Composition,Settings,Profile}
 #[derive(Clone,Copy)]
-pub(crate) enum Navigate{Path,Tools,AddProfile}
-enum Outcome{Log(String),Plan(Plan),History(History),Recovered(Vec<History>),Imported(Template),Inventory(String,usize,Inventory)}
+pub(crate) enum Navigate{Path,Tools,AddProfile,Ports,Processes}
+enum Outcome{Log(String),Plan(Plan),History(History),Recovered(Vec<History>),Imported(Template),Inventory((String,String,Profile),Inventory)}
 type Reply=Result<Outcome,String>;
-struct Job{label:String,rx:Receiver<Reply>}
+struct Job{label:String,rx:Receiver<Reply>,scope:Option<(String,String,Profile)>}
 pub(crate) struct Page{
     library:Library,dirty:bool,selected:String,filter:String,section:Section,detail:Detail,editor:Option<Template>,
-    job:Option<Job>,log:String,scope:Option<(String,usize)>,plan:Option<Plan>,plan_template:Option<Template>,
+    job:Option<Job>,log:String,scope:Option<(String,String,Profile)>,plan:Option<Plan>,plan_template:Option<Template>,
     planned_project_name:String,selected_file:usize,approve_write:bool,approve_run:bool,approve_attach:bool,copy_isolation:bool,approve_delete:bool,
     import_dir:String,raw_path:String,raw:String,profile_file:String,extension:String,extension_version:String,
     source_file:String,inventory:Option<Inventory>,navigate:Option<Navigate>,
@@ -54,6 +54,10 @@ impl Page{
             approve_write:false,approve_run:false,approve_attach:false,copy_isolation:false,approve_delete:false,import_dir:String::new(),raw_path:String::new(),raw:String::new(),
             profile_file:String::new(),extension:String::new(),extension_version:String::new(),source_file:String::new(),inventory:None,navigate:None}
     }
+    pub fn go_profile(&mut self){ self.section=Section::Profiles; }
+    pub fn go_code(&mut self){ self.section=Section::Code; }
+    pub fn activity(&self)->Option<&str>{self.job.as_ref().map(|j|j.label.as_str())}
+    pub fn invalidate_context(&mut self){self.scope=None;self.clear_plan();self.approve_run=false;self.inventory=None;}
     pub fn busy(&self)->bool{self.job.is_some()}
     pub fn take_navigation(&mut self)->Option<Navigate>{self.navigate.take()}
     pub fn save(&mut self,frame:&mut eframe::Frame){
@@ -63,17 +67,18 @@ impl Page{
         if self.busy(){return;}
         let(tx,rx)=mpsc::channel();let ctx=ui.ctx().clone();
         thread::spawn(move||{let _=tx.send(work());ctx.request_repaint();});
-        self.job=Some(Job{label:label.into(),rx});self.approve_run=false;self.approve_write=false;self.approve_attach=false;
+        self.job=Some(Job{label:label.into(),rx,scope:self.scope.clone()});self.approve_run=false;self.approve_write=false;self.approve_attach=false;
     }
     pub fn poll(&mut self,_ctx:&egui::Context){
         let reply=match self.job.as_ref().map(|j|j.rx.try_recv()){
             Some(Ok(r))=>r,Some(Err(TryRecvError::Disconnected))=>Err("Фоновая операция прервана.".into()),_=>return,
         };
+        let same_scope=self.job.as_ref().is_some_and(|j|j.scope==self.scope);
         self.job=None;
         match reply{
             Err(e)=>self.log=format!("Ошибка: {e}"),
             Ok(Outcome::Log(s))=>self.log=s,
-            Ok(Outcome::Plan(p))=>{self.log="Предпросмотр готов. Проверьте каждый конфликт.".into();self.plan=Some(p);self.selected_file=0;},
+            Ok(Outcome::Plan(p))=>{if !same_scope{self.log="Контекст предпросмотра изменился; создайте новый план.".into();return;} self.log="Предпросмотр готов. Проверьте каждый конфликт.".into();self.plan=Some(p);self.selected_file=0;},
             Ok(Outcome::History(h))=>{
                 self.log=h.result.clone();
                 if let Some(old)=self.library.history.iter_mut().find(|x|x.id==h.id){*old=h;}else{self.library.history.insert(0,h);}
@@ -82,7 +87,7 @@ impl Page{
             Ok(Outcome::Recovered(items))=>{let mut count=0;for h in items{if !self.library.history.iter().any(|x|x.id==h.id){self.library.history.push(h);count+=1;}}
                 self.log=format!("Новых резервных копий: {count}");self.dirty=true;},
             Ok(Outcome::Imported(t))=>{self.editor=Some(t);self.section=Section::Templates;self.detail=Detail::Settings;self.clear_plan();self.log="Импортирован черновик. Проверьте все ресурсы перед сохранением.".into();},
-            Ok(Outcome::Inventory(directory,index,i))=>{self.log=format!("Обнаружение завершено. Инструментов: {}. {}",i.tools.len(),i.issues.join("; "));if self.scope.as_ref()==Some(&(directory,index)){self.inventory=Some(i);} }
+            Ok(Outcome::Inventory(scope,i))=>{self.log=format!("Обнаружение завершено. Инструментов: {}. {}",i.tools.len(),i.issues.join("; "));if self.scope.as_ref()==Some(&scope){self.inventory=Some(i);} }
         }
     }
     fn clear_plan(&mut self){self.plan=None;self.plan_template=None;self.approve_write=false;self.approve_attach=false;self.approve_delete=false;}
@@ -92,7 +97,7 @@ impl Page{
         if p.environment.snapshot.as_ref().is_some_and(|x|x.id==t.id){p.environment.effective(t)}else{t.clone()}
     }
     fn scope_changed(&mut self,p:&Project,i:usize){
-        let scope=(p.directory.clone(),i);
+        let scope=(p.id.clone(),p.directory.clone(),p.profiles[i].clone());
         if self.scope.as_ref()!=Some(&scope){self.scope=Some(scope);self.clear_plan();self.approve_run=false;self.inventory=None;}
     }
     pub fn show(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,applied:bool,other_busy:bool){
@@ -170,7 +175,7 @@ impl Page{
             }
         });
         match self.detail{
-            Detail::Composition=>self.composition(ui,project,index,&t,idle),
+            Detail::Composition=>self.composition(ui,project,index,&t,applied,idle),
             Detail::Settings=>{
                 field(ui,"Абсолютная папка импорта / нового экспорта",&mut self.import_dir);
                 ui.horizontal_wrapped(|ui|{
@@ -268,7 +273,7 @@ impl Page{
         });
         if keep{self.editor=Some(t);}
     }
-    fn composition(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,template:&Template,idle:bool){
+    fn composition(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,template:&Template,applied:bool,idle:bool){
         let t=self.effective(&project.profiles[index],template);
         let req=t.requirements();
         ui.horizontal_wrapped(|ui|{
@@ -282,8 +287,8 @@ impl Page{
             ui.horizontal_wrapped(|ui|{ui.label(RichText::new(k).strong());ui.label(v);info(ui,status);});
         }
         ui.horizontal_wrapped(|ui|{
-            if action(ui,"Обнаружить",idle){let p=project.clone();self.start(ui,"Поиск инструментов",move||operations::scan(&p,index).map(|i|Outcome::Inventory(p.directory.clone(),index,i)));}
-            if action(ui,"Проверить версии",idle&&self.approve_run){let p=project.clone();self.start(ui,"Проверка версий инструментов",move||operations::check_tools(&p,index,req).map(Outcome::Log));}
+            if action(ui,"Обнаружить",idle){let p=project.clone();self.start(ui,"Поиск инструментов",move||operations::scan(&p,index).map(|i|Outcome::Inventory((p.id.clone(),p.directory.clone(),p.profiles[index].clone()),i)));}
+            if action(ui,"Проверить версии",idle&&applied&&self.approve_run){let p=project.clone();self.start(ui,"Проверка версий инструментов",move||operations::check_tools(&p,index,req).map(Outcome::Log));}
             if action(ui,"Инструменты",!self.busy()){self.navigate=Some(Navigate::Tools);}
         });
         ui.checkbox(&mut self.approve_run,"Доверяю инструментам проекта и разрешаю запуск проверок");
@@ -314,7 +319,7 @@ impl Page{
             if action(ui,"Подключить / обновить",idle&&self.approve_attach){
                 let p=&mut project.profiles[index];
                 match Binding::attach(p,template,self.copy_isolation){
-                    Ok(report)=>{for task in templates::tasks(template){if !p.tasks.iter().any(|old|old.name==task.name){p.tasks.push(task);}}
+                    Ok(report)=>{for task in templates::tasks(template){if !p.tasks.iter().any(|old|old.name==task.name){let mut task=task;task.id=model::unique_id();task.provenance=format!("{} · r{}",template.id,template.revision);p.tasks.push(task);}}
                         self.clear_plan();self.log=report.join("\n");}
                     Err(e)=>self.log=e,
                 }
@@ -336,8 +341,9 @@ impl Page{
             let valid=self.plan.as_ref().is_some_and(|p|p.requested_root==PathBuf::from(project.directory.trim())&&p.profile_index==index&&p.profile==project.profiles[index].name)
                 &&self.planned_project_name==project.name
                 &&self.plan_template.as_ref().is_some_and(|x|x==&t||project.profiles[index].environment.snapshot.as_ref().is_some_and(|s|self.effective(&project.profiles[index],s)==*x));
+            if !applied{info(ui,"Сначала примените профиль; после этого подготовьте новый план.");}
             if !valid{ui.colored_label(Color32::YELLOW,"План устарел — обновите предпросмотр.");}
-            self.plan_ui(ui,idle&&valid);
+            self.plan_ui(ui,idle&&valid&&applied);
         }
     }
     fn preview(&mut self,ui:&egui::Ui,project:&Project,index:usize,t:Template){
@@ -393,9 +399,10 @@ impl Page{
         field(ui,"Имя профиля",&mut p.name);field(ui,"Рабочая папка (пусто — папка проекта)",&mut p.workdir);
         ui.checkbox(&mut p.isolated_path,"Изолированный PATH");
         field(ui,"Подключённое виртуальное окружение",&mut p.venv);
+        info(ui,"Локальные значения сохраняются в приложении. Секреты задавайте в переменных сеанса задач выше.");
         multi(ui,"Локальные переменные ИМЯ=значение",&mut p.variables,4);
         field(ui,"Терминал",&mut p.terminal);multi(ui,"Аргументы терминала, по одному на строку",&mut p.terminal_args,2);
-        field(ui,"Порты для наблюдения",&mut p.ports);
+        if action(ui,"Ожидаемые порты",idle){self.navigate=Some(Navigate::Ports); }
         heading(ui,"Локальные переопределения");
         let b=&mut p.environment;
         if let Some(s)=&b.snapshot{ui.label(format!("{} · r{}",s.name,s.revision));}else{info(ui,"Шаблон не привязан.");}
@@ -404,11 +411,10 @@ impl Page{
         if action(ui,"Отвязать шаблон",idle&&b.snapshot.is_some()){b.snapshot=None;self.clear_plan();self.log="Отвязка: локальные настройки и файлы оставлены без изменений.".into();}
         info(ui,"Изменения вступают в силу после применения профиля основной кнопкой приложения.");
         heading(ui,"Локальные задачи");
-        let jobs=p.tasks.clone();
-        for task in jobs.iter().filter(|t|!t.program.is_empty()){
-            ui.horizontal_wrapped(|ui|{ui.label(format!("{} — {}",task.name,task.program));if action(ui,"Запустить",idle&&applied&&self.approve_run){let p=project.clone();let t=task.clone();self.start(ui,"Локальная задача",move||operations::task(&p,index,&t).map(Outcome::Log));}});
-        }
+        if action(ui,"К задачам профиля",idle){self.navigate=Some(Navigate::Processes);}
+        let old_source=self.source_file.clone();
         field(ui,"Исходный файл для проверок (относительно проекта)",&mut self.source_file);
+        if old_source!=self.source_file{self.approve_run=false;}
         ui.horizontal_wrapped(|ui|{
             for (label,command) in [("Проверить формат","clang-format"),("Статический анализ","clang-tidy")]{
                 if action(ui,label,idle&&applied&&self.approve_run){
@@ -441,16 +447,16 @@ impl Page{
         let b=b.clone();
         ui.checkbox(&mut self.approve_run,"Доверяю выбранным исполняемым файлам и зависимостям; разрешаю запуск выбранной операции");
         ui.horizontal_wrapped(|ui|{
-            if action(ui,"Создать / пересоздать",idle&&self.approve_run){
+            if action(ui,"Создать / пересоздать",idle&&applied&&self.approve_run){
                 match root.clone(){Ok(root)=>{let b=b.clone();self.start(ui,"Создание окружения",move||operations::create(&root,&b.venv_target,&b.python_exe,&b.uv_exe,b.manager,&b.python_version).map(Outcome::Log));},Err(e)=>self.log=e}
             }
-            if action(ui,"Проверить и пакеты",idle&&self.approve_run){
+            if action(ui,"Проверить и пакеты",idle&&applied&&self.approve_run){
                 match root.clone(){Ok(root)=>{let target=b.venv_target.clone();self.start(ui,"Проверка Python и зависимостей",move||operations::inspect(&root,&target).map(Outcome::Log));},Err(e)=>self.log=e}
             }
-            if action(ui,"Синхронизировать",idle&&self.approve_run){
+            if action(ui,"Синхронизировать",idle&&applied&&self.approve_run){
                 match root.clone(){Ok(root)=>{let b=b.clone();self.start(ui,"Установка зависимостей",move||operations::sync(&root,&b.venv_target,&b.uv_exe,b.manager,&b.requirements_path).map(Outcome::Log));},Err(e)=>self.log=e}
             }
-            if action(ui,"Подключить",idle&&self.approve_run){
+            if action(ui,"Подключить",idle&&applied&&self.approve_run){
                 match root.clone().and_then(|r|operations::environment(&r,&b.venv_target)){
                     Ok(_)=>{p.venv=b.venv_target.clone();self.log="Окружение подключено к черновику. Примените профиль.".into();self.approve_run=false;},Err(e)=>self.log=e
                 }
@@ -458,7 +464,7 @@ impl Page{
             if action(ui,"Отсоединить",idle&&!p.venv.is_empty()){p.venv.clear();self.log="Отсоединено от черновика; каталог сохранён.".into();}
         });
         if action(ui,"Открыть терминал",idle&&applied){self.log=workspace::open_terminal(project,&project.profiles[index]).map(|_|"Терминал открыт.".into()).unwrap_or_else(|e|e);}
-        if action(ui,"Найти инструменты",idle){let p=project.clone();self.start(ui,"Поиск инструментов",move||operations::scan(&p,index).map(|i|Outcome::Inventory(p.directory.clone(),index,i)));}
+        if action(ui,"Найти инструменты",idle){let p=project.clone();self.start(ui,"Поиск инструментов",move||operations::scan(&p,index).map(|i|Outcome::Inventory((p.id.clone(),p.directory.clone(),p.profiles[index].clone()),i)));}
         if action(ui,"Перейти к инструментам",idle){self.navigate=Some(Navigate::Tools);}
     }
     fn code_page(&mut self,ui:&mut egui::Ui,project:&mut Project,index:usize,applied:bool,idle:bool){
@@ -480,17 +486,19 @@ impl Page{
             if t.vscode.profile_source.is_empty(){info(ui,"Нативный файл профиля не включён; настройте его вручную.");}
             else{ui.label("Нативный файл хранится в снимке. Для получения используйте экспорт библиотеки.");}
         }
+        let old_ext=(self.extension.clone(),self.extension_version.clone());
         field(ui,"Расширение publisher.name",&mut self.extension);
         field(ui,"Версия расширения (пусто — по умолчанию)",&mut self.extension_version);
+        if old_ext!=(self.extension.clone(),self.extension_version.clone()){self.approve_run=false;}
         ui.checkbox(&mut self.approve_run,"Доверяю VS Code, подтверждаю запуск или изменение расширения выбранного профиля");
         ui.horizontal_wrapped(|ui|{
             for (label,act) in [("Открыть проект",CodeAction::Open),("Список и версии",CodeAction::List),("Установить",CodeAction::Install),("Удалить",CodeAction::Remove)]{
-                if action(ui,label,idle&&self.approve_run&&b.vscode_confirmed){
+                if action(ui,label,idle&&applied&&self.approve_run&&b.vscode_confirmed){
                     match root.clone(){Ok(root)=>{let b=b.clone();let ext=self.extension.clone();let version=self.extension_version.clone();self.start(ui,label,move||operations::code(&root,&b.vscode_cli,&b.vscode_profile,act,&ext,&version).map(Outcome::Log));},Err(e)=>self.log=e}
                 }
             }
         });
-        if action(ui,"Найти CLI",idle){let p=project.clone();self.start(ui,"Поиск VS Code",move||operations::scan(&p,index).map(|i|Outcome::Inventory(p.directory.clone(),index,i)));}
+        if action(ui,"Найти CLI",idle){let p=project.clone();self.start(ui,"Поиск VS Code",move||operations::scan(&p,index).map(|i|Outcome::Inventory((p.id.clone(),p.directory.clone(),p.profiles[index].clone()),i)));}
         if !applied{info(ui,"Сохраните локальные настройки основной кнопкой применения профиля.");}
         heading(ui,"Настройки проекта");
         if action(ui,"Конфигурации .vscode",idle){self.section=Section::Templates;self.detail=Detail::Composition;if let Some(s)=b.snapshot{self.selected=s.id;}}

@@ -55,14 +55,14 @@ pub(crate) fn matches_version(text:&str,version:&str)->bool{
 pub(crate) fn requirement_status(name:&str,tool:Option<&Tool>,version:&str,probes:&Probes)->(&'static str,bool){
     let Some(tool)=tool else{return ("Не проверен",false);};
     let Some(file)=tool.active.as_ref().or(tool.path_candidate.as_ref()) else{
-        return (if tool.found(){"Найден, но не активен"}else{"Отсутствует"},false);
+        return (if tool.found(){"Найден, но не активен"}else{"Не найден при текущем поиске"},false);
     };
     if !tool.locations.iter().any(|l|l.detected()&&detection::same_path(&l.file,file)){
         return ("Псевдоним или недоступный файл",false);
     }
     if version=="*"{return ("Доступен",true);}
     let expected = crate::tools::catalog::CATALOG.iter().find(|i|crate::path::tool_key(i.command)==name).map(|i|i.args).unwrap_or("--version");
-    match probes.results.get(file).filter(|r|r.profile_context && r.arguments.trim()==expected).map(|r|&r.result) {
+    match probes.get(file).filter(|r|r.profile_context && r.arguments.trim()==expected).map(|r|&r.result) {
         Some(Ok(text)) if matches_version(text,version)=>("Версия совпадает",true),
         Some(Ok(_))=>("Версия не совпадает / не распознана",false),
         Some(Err(_))=>("Ошибка проверки версии",false),

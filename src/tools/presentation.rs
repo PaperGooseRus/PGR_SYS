@@ -66,7 +66,7 @@ pub(crate) fn version_label(ui: &mut egui::Ui, result: Option<&ProbeResult>) -> 
     let response = ui.label(version_caption(result));
     if let Some(result) = result {
         let text = match &result.result { Ok(text) | Err(text) => text };
-        response.on_hover_text(format!("Аргументы: {}\n{}", result.arguments.replace('\n', " "), text))
+        response.on_hover_text(format!("Время проверки (UTC Unix): {}\nАргументы: {}\n{}",result.time, result.arguments.replace('\n', " "), text))
     } else { response }
 }
 
@@ -74,7 +74,7 @@ pub(crate) fn version_label(ui: &mut egui::Ui, result: Option<&ProbeResult>) -> 
 mod tests {
     use super::*;
     fn result(text: &str) -> ProbeResult {
-        ProbeResult { arguments: "--version".into(), profile_context: true, result: Ok(text.into()) }
+        ProbeResult::test_result(text)
     }
     #[test]
     fn version_caption_uses_observed_output() {

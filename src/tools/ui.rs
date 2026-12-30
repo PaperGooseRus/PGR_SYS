@@ -1,7 +1,7 @@
 //! Интерфейс каталога инструментов. Системные операции отделены от черновика профиля.
 use crate::{
     background::Background,
-    path::{layout::child, scanner::FileKind, tool_key},
+    path::{layout::child, scanner::FileKind},
     tools::{catalog::{self, Item}, detection::{self, Input, Inventory, Tool},
         packages::{Action, Manager, Request}, versions::Probes, management::{Management, Section}, presentation::{self,Tone}, providers::OperationState},
     workspace::Project,
@@ -13,10 +13,10 @@ use std::path::PathBuf;
 enum DetailTab { #[default] Overview, Versions, Path, Management }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum StatusFilter { #[default] All, Found, Updates, NotFound }
+enum StatusFilter { #[default] All, Found, Updates, NotFound, Active, Unverified, Required }
 impl StatusFilter {
     fn title(self) -> &'static str { match self {
-        Self::All=>"Все состояния",Self::Found=>"Найденные",Self::Updates=>"Есть обновление",Self::NotFound=>"Не найденные"
+        Self::All=>"Все состояния",Self::Found=>"Найденные",Self::Updates=>"Есть обновление",Self::NotFound=>"Не найденные",Self::Active=>"Активные",Self::Unverified=>"Версия не проверена",Self::Required=>"Требования профиля"
     }}
 }
 
@@ -126,6 +126,22 @@ impl Page {
         }
     }
 
+    pub fn invalidate(&mut self) {
+        self.refresh_inventory();
+        self.probes.invalidate();
+        self.confirm = None;
+        self.confirm_ack = false;
+        self.management.invalidate_confirmation();
+    }
+    pub fn readiness(&self, project: &Project, index: usize) -> String {
+        if self.input.as_ref() != Some(&Input::new(project,index)) || self.scan.is_some() {
+            return "Не проверено".into();
+        }
+        let Some(Ok(inv)) = &self.inventory else { return "Не проверено".into(); };
+        let req = &project.profiles[index].requirements;
+        let matched = req.iter().filter(|(k,v)| crate::tools::diagnostics::requirement_status(k.as_str(),inv.tools.get(*k),v.as_str(),&self.probes).1).count();
+        format!("Требования: {matched}/{}",req.len())
+    }
     fn refresh_inventory(&mut self) {
         self.inventory = None;
         self.refresh = true;
@@ -158,8 +174,8 @@ impl Page {
             }) {
                 self.probes.invalidate();
             }
+            self.invalidate();
             self.input = Some(input);
-            self.refresh_inventory();
         }
         if self.refresh && self.scan.is_none() {
             if let Some(input) = self.input.clone() {
@@ -311,7 +327,7 @@ impl Page {
                 });
             }
             egui::ComboBox::from_id_salt("tool_status_filter").selected_text(self.status_filter.title()).show_ui(ui, |ui| {
-                for filter in [StatusFilter::All, StatusFilter::Found, StatusFilter::Updates, StatusFilter::NotFound] {
+                for filter in [StatusFilter::All, StatusFilter::Found, StatusFilter::Updates, StatusFilter::NotFound,StatusFilter::Active,StatusFilter::Unverified,StatusFilter::Required] {
                     ui.selectable_value(&mut self.status_filter, filter, filter.title());
                 }
             });
@@ -377,6 +393,9 @@ impl Page {
                     StatusFilter::All => true, StatusFilter::Found => self.installed(item),
                     StatusFilter::Updates => self.has_update(item),
                     StatusFilter::NotFound => !self.installed(item) && self.inventory.as_ref().is_some_and(Result::is_ok),
+                    StatusFilter::Active=>self.found_tool(item).is_some_and(|t|t.active.is_some()),
+                    StatusFilter::Required=>project.profiles[index].requirements.contains_key(&item.key()),
+                    StatusFilter::Unverified=>self.found_tool(item).and_then(|t|t.active.as_ref().or(t.path_candidate.as_ref())).is_some_and(|f|self.probes.get(f).is_none()),
                 })
                 && (filter.is_empty() || item.name.to_lowercase().contains(&filter)
                     || item.command.to_lowercase().contains(&filter)
@@ -397,7 +416,7 @@ impl Page {
                 let key = item.key();
                 let found = self.found_tool(item);
                 let active = found.and_then(|t| t.active.as_ref().or(t.path_candidate.as_ref()));
-                let version = active.and_then(|file|self.probes.results.get(file));
+                let version = active.and_then(|file|self.probes.get(file));
                 let caption = if version.is_some() { presentation::version_caption(version) } else { String::new() };
                 let title = if caption.is_empty() { item.name.clone() } else { format!("{} · {caption}", item.name) };
                 ui.push_id(&key, |ui| {
@@ -467,7 +486,7 @@ impl Page {
                 ui.strong("Активная версия");
                 let active = tool.active.as_ref().or(tool.path_candidate.as_ref());
                 if let Some(file) = active {
-                    presentation::version_label(ui,self.probes.results.get(file));
+                    presentation::version_label(ui,self.probes.get(file));
                     ui.label(file.display().to_string());
                     if presentation::action(ui,true,"Открыть версии",150.0).clicked() {
                         self.location = Some(file.clone()); self.detail_tab = DetailTab::Versions;
@@ -534,7 +553,7 @@ impl Page {
             egui::Grid::new("versions_table").striped(true).spacing([12.0,6.0]).show(ui,|ui|{
                 ui.strong("Версия"); ui.strong("Расположение"); ui.strong("Источник"); ui.strong("Состояние"); ui.end_row();
                 for location in &tool.locations {
-                    let result = self.probes.results.get(&location.file);
+                    let result = self.probes.get(&location.file);
                     let selected = self.location.as_ref()==Some(&location.file);
                     let caption = presentation::version_caption(result);
                     if ui.selectable_label(selected,caption).on_hover_text(location.file.display().to_string()).clicked() {
@@ -564,7 +583,7 @@ impl Page {
             ui.strong("Выбранный файл");
             ui.monospace(location.file.display().to_string());
             ui.small(location.kind.map(|kind|kind.title()).unwrap_or("Тип файла неизвестен"));
-            if let Some(result)=self.probes.results.get(&location.file) {
+            if let Some(result)=self.probes.get(&location.file) {
                 ui.collapsing("Вывод проверки версии",|ui|{
                     ui.small(format!("Аргументы: {}",result.arguments.replace('\n'," ")));
                     match &result.result { Ok(text)=>{ui.monospace(text);},Err(error)=>{presentation::status(ui,error,Tone::Error);} }
