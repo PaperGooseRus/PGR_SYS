@@ -1,10 +1,11 @@
 use crate::{
     path::{
-        layout::{action_button, editor_columns},
-        path_key, path_rows, tool_key, venv_bin, PathEntry, Resolver,
+        layout::{action_button, editor_columns, editor_with_preview},
+        scanner::{Preview, profile_directory},
+        path_key, path_rows, venv_bin, PathEntry, Resolver,
     },
     workspace::{
-        check_version, label, listening_ports, open_folder, open_terminal, process_tree,
+        label, listening_ports, open_folder, open_terminal, process_tree,
         profile_command, PortRow, Profile, Project, Running, Task, MIB, SETTINGS_KEY,
     },
 };
@@ -200,10 +201,8 @@ pub(crate) struct App {
     path_page: PathPage,
 
     query: String,
-    version_args: String,
-    version_rx: Option<Work<String>>,
-    version_label: String,
-    version_result: Option<Result<String, String>>,
+    path_preview: Preview,
+    tools: crate::tools::ui::Page,
 
     port_rx: Option<Work<Vec<PortRow>>>,
     port_result: Option<Result<Vec<PortRow>, String>>,
@@ -249,10 +248,8 @@ impl App {
             path_page: PathPage::default(),
 
             query: "python".into(),
-            version_args: "--version".into(),
-            version_rx: None,
-            version_label: String::new(),
-            version_result: None,
+            path_preview: Preview::default(),
+            tools: crate::tools::ui::Page::default(),
 
             port_rx: None,
             port_result: None,
@@ -280,7 +277,7 @@ impl App {
         self.task = 0;
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         if let Some(running) = self.running.as_mut() {
             match running.child.try_wait() {
                 Ok(Some(status)) => {
@@ -294,9 +291,8 @@ impl App {
             }
         }
 
-        if let Some(result) = completed(&mut self.version_rx) {
-            self.version_result = Some(result);
-        }
+        self.path_preview.poll();
+        self.tools.poll(ctx);
 
         if let Some(result) = completed(&mut self.port_rx) {
             self.port_result = Some(result);
@@ -449,6 +445,11 @@ impl App {
                     self.system.total_memory() as f64 / MIB,
                 ));
 
+                if let Some(activity) = self.tools.package_activity() {
+                    ui.separator();
+                    ui.label(format!("WinGet: {activity}"));
+                }
+
                 if self.dirty() {
                     ui.strong("Есть черновик проекта");
                 }
@@ -507,13 +508,9 @@ impl App {
 
         match self.path_page {
             #[cfg(windows)]
-            PathPage::Windows => self.windows_path.show(ui, _frame),
+            PathPage::Windows => self.windows_path.show(ui, _frame, &mut self.path_preview),
             PathPage::Profile => self.profile_path_page(ui),
-            PathPage::Effective => {
-                egui::ScrollArea::both()
-                    .id_salt("effective_path_preview")
-                    .show(ui, |ui| self.effective_path_page(ui));
-            }
+            PathPage::Effective => self.effective_path_page(ui),
         }
     }
 
@@ -534,6 +531,8 @@ impl App {
             data.get_temp::<Option<usize>>(selection_id).flatten()
         });
 
+        let root = PathBuf::from(self.draft.directory.trim());
+        let root = root.is_absolute().then_some(root);
         let profile = &mut self.draft.profiles[self.profile];
         ui.checkbox(
             &mut profile.isolated_path,
@@ -545,7 +544,8 @@ impl App {
             selected = None;
         }
 
-        let (mut lists, mut actions) = editor_columns(ui);
+        let (mut editor, mut below) = editor_with_preview(ui);
+        let (mut lists, mut actions) = editor_columns(&mut editor);
 
         lists.group(|ui| {
             egui::ScrollArea::vertical()
@@ -631,232 +631,115 @@ impl App {
                 }
             });
 
+        let target = selected.and_then(|row| profile.paths.get(row))
+            .map(|entry| profile_directory(root.as_deref(), &entry.directory));
+        self.path_preview.show(&mut below, target);
         ui.ctx().data_mut(|data| data.insert_temp(selection_id, selected));
     }
 
     fn effective_path_page(&mut self, ui: &mut egui::Ui) {
+        let selection_id = ui.make_persistent_id(("effective_path_selection", self.selected, self.profile));
+        let mut selected = ui.ctx().data_mut(|data| {
+            data.get_temp::<Option<PathBuf>>(selection_id).flatten()
+        });
+        let (mut editor, mut below) = editor_with_preview(ui);
         let root = match self.draft.root() {
             Ok(root) => root,
             Err(error) => {
-                ui.label(error);
+                editor.label(error);
+                self.path_preview.show(&mut below, None);
                 return;
             }
         };
 
         let profile = &self.draft.profiles[self.profile];
-
-        field(ui, "Что запустится?", &mut self.query);
-
-        let saved = &self.projects[self.selected];
-        if let Some(profile) = saved.profiles.get(self.profile) {
-            let previous = saved
-                .root()
-                .and_then(|root| Resolver::new(&root, profile))
-                .and_then(|resolver| resolver.resolve(&self.query));
-            ui.label(format!("Применено: {}", resolved_text(previous)));
-        } else {
-            ui.label("Применено: профиль ещё не сохранён.");
+        let rows = path_rows(&root, profile);
+        if selected.as_ref().is_some_and(|directory| !rows.iter().any(|row| &row.dir == directory)) {
+            selected = None;
         }
 
-        match Resolver::new(&root, profile) {
-            Ok(resolver) => {
-                let chosen = resolver.resolve(&self.query);
-                ui.label(format!("Черновик: {}", resolved_text(chosen.clone())));
+        egui::ScrollArea::both().id_salt("effective_path_preview")
+            .auto_shrink([false, false]).show(&mut editor, |ui| {
+                field(ui, "Что запустится?", &mut self.query);
 
-                for candidate in resolver.candidates(&self.query) {
-                    let status = if candidate.wrapper {
-                        "обёртка, прямой запуск отключён"
-                    } else if chosen.as_ref().ok() == Some(&candidate.file) {
-                        "выбран"
-                    } else {
-                        "альтернатива"
-                    };
-
-                    ui.monospace(format!(
-                        "{} · {} · {status}",
-                        candidate.file.display(),
-                        candidate.source
-                    ));
+                let saved = &self.projects[self.selected];
+                if let Some(profile) = saved.profiles.get(self.profile) {
+                    let previous = saved
+                        .root()
+                        .and_then(|root| Resolver::new(&root, profile))
+                        .and_then(|resolver| resolver.resolve(&self.query));
+                    ui.label(format!("Применено: {}", resolved_text(previous)));
+                } else {
+                    ui.label("Применено: профиль ещё не сохранён.");
                 }
-            }
-            Err(error) => {
-                ui.label(error);
-            }
-        }
 
-        ui.small(
-            "Предпросмотр относится к прямому запуску, без псевдонимов и функций оболочки.",
-        );
+                match Resolver::new(&root, profile) {
+                    Ok(resolver) => {
+                        let chosen = resolver.resolve(&self.query);
+                        ui.label(format!("Черновик: {}", resolved_text(chosen.clone())));
 
-        ui.separator();
-        egui::CollapsingHeader::new("Итоговый порядок поиска")
-            .default_open(true)
-            .show(ui, |ui| {
-                let mut seen = HashSet::new();
-
-                egui::Grid::new("effective_path")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for row in path_rows(&root, profile) {
-                            let state = if !row.enabled {
-                                "Не участвует"
-                            } else if !row.dir.is_dir() {
-                                "Каталог не найден"
-                            } else if !seen.insert(path_key(&row.dir)) {
-                                "Дубликат"
+                        for candidate in resolver.candidates(&self.query) {
+                            let status = if candidate.wrapper {
+                                "обёртка, прямой запуск отключён"
+                            } else if chosen.as_ref().ok() == Some(&candidate.file) {
+                                "выбран"
                             } else {
-                                "Доступен"
+                                "альтернатива"
                             };
 
-                            ui.label(row.source);
-                            ui.monospace(row.dir.display().to_string());
-                            ui.label(state);
-                            ui.end_row();
+                            ui.monospace(format!(
+                                "{} · {} · {status}",
+                                candidate.file.display(),
+                                candidate.source
+                            ));
                         }
+                    }
+                    Err(error) => {
+                        ui.label(error);
+                    }
+                }
+
+                ui.small(
+                    "Предпросмотр относится к прямому запуску, без псевдонимов и функций оболочки.",
+                );
+
+                ui.separator();
+                egui::CollapsingHeader::new("Итоговый порядок поиска")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let mut seen = HashSet::new();
+                        egui::Grid::new("effective_path").striped(true).show(ui, |ui| {
+                            for (index, row) in rows.iter().enumerate() {
+                                let state = if !row.enabled {
+                                    "Не участвует"
+                                } else if !row.dir.is_dir() {
+                                    "Каталог не найден"
+                                } else if !seen.insert(path_key(&row.dir)) {
+                                    "Дубликат"
+                                } else {
+                                    "Доступен"
+                                };
+                                ui.label(row.source);
+                                ui.push_id(index, |ui| {
+                                    if ui.selectable_label(
+                                        selected.as_ref() == Some(&row.dir),
+                                        egui::RichText::new(row.dir.display().to_string()).monospace(),
+                                    ).clicked() {
+                                        selected = Some(row.dir.clone());
+                                    }
+                                });
+                                ui.label(state);
+                                ui.end_row();
+                            }
+                        });
                     });
             });
+        self.path_preview.show(&mut below, selected.clone().map(Ok));
+        ui.ctx().data_mut(|data| data.insert_temp(selection_id, selected));
     }
 
     fn tools_page(&mut self, ui: &mut egui::Ui) {
-        ui.label("Имена инструментов — по одному на строку");
-        ui.text_edit_multiline(&mut self.draft.profiles[self.profile].tools);
-        field(
-            ui,
-            "Один аргумент проверки версии, например --version",
-            &mut self.version_args,
-        );
-
-        let profile = &self.draft.profiles[self.profile];
-        let resolver = match self
-            .draft
-            .root()
-            .and_then(|root| Resolver::new(&root, profile))
-        {
-            Ok(resolver) => resolver,
-            Err(error) => {
-                ui.label(error);
-                return;
-            }
-        };
-
-        let mut seen = HashSet::new();
-        let mut change_pin = None;
-        let mut probe = None;
-
-        for name in profile
-            .tools
-            .lines()
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
-        {
-            let key = tool_key(name);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-
-            let chosen = resolver.resolve(name);
-            ui.push_id(&key, |ui| {
-                ui.collapsing(
-                    format!("{name} — {}", resolved_text(chosen.clone())),
-                    |ui| {
-                        if let Some(file) = profile.pins.get(&key) {
-                            ui.monospace(format!("Закреплено: {}", file.display()));
-                            if ui.button("Открепить").clicked() {
-                                change_pin = Some((key.clone(), None));
-                            }
-                        }
-
-                        if let Ok(file) = &chosen {
-                            if ui
-                                .add_enabled(
-                                    self.version_rx.is_none(),
-                                    egui::Button::new("Проверить версию"),
-                                )
-                                .clicked()
-                            {
-                                probe = Some((name.to_owned(), file.clone()));
-                            }
-                        }
-
-                        for candidate in resolver.candidates(name) {
-                            ui.horizontal_wrapped(|ui| {
-                                let state = if candidate.wrapper {
-                                    "обёртка, прямой запуск отключён"
-                                } else if chosen.as_ref().ok() == Some(&candidate.file) {
-                                    "выбран"
-                                } else {
-                                    "альтернатива"
-                                };
-
-                                ui.monospace(format!(
-                                    "{} · {state}",
-                                    candidate.file.display()
-                                ));
-
-                                if !candidate.wrapper && ui.button("Закрепить").clicked() {
-                                    change_pin =
-                                        Some((key.clone(), Some(candidate.file)));
-                                }
-                            });
-                        }
-                    },
-                );
-            });
-        }
-
-        if let Some((key, value)) = change_pin {
-            let pins = &mut self.draft.profiles[self.profile].pins;
-            match value {
-                Some(file) => {
-                    pins.insert(key, file);
-                }
-                None => {
-                    pins.remove(&key);
-                }
-            }
-        }
-
-        if let Some((name, file)) = probe {
-            self.version_label = format!("{name} · {}", file.display());
-            self.version_result = None;
-
-            let command = file
-                .to_str()
-                .ok_or_else(|| "Путь не представим как текст.".to_owned())
-                .and_then(|file| {
-                    profile_command(
-                        &self.draft,
-                        &self.draft.profiles[self.profile],
-                        file,
-                        &self.version_args,
-                    )
-                });
-
-            match command {
-                Ok(command) => {
-                    self.version_rx =
-                        Some(background(move || check_version(command)));
-                }
-                Err(error) => {
-                    self.version_result = Some(Err(error));
-                }
-            }
-        }
-
-        if self.version_rx.is_some() {
-            ui.label(format!("Проверяется: {}", self.version_label));
-        }
-
-        if let Some(result) = &self.version_result {
-            let text = match result {
-                Ok(text) | Err(text) => text,
-            };
-            ui.label(format!("{}: {text}", self.version_label));
-        }
-
-        ui.small(
-            "Поиск не запускает файлы. Проверка версии запускает выбранный файл с окружением черновика.",
-        );
+        self.tools.show(ui, &mut self.draft, self.profile);
     }
 
     fn environments_page(&mut self, ui: &mut egui::Ui) {
@@ -1156,7 +1039,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.poll();
+        self.poll(ctx);
         self.top(ctx, frame);
         self.sidebar(ctx);
         self.bottom(ctx);
@@ -1164,11 +1047,12 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.tab == Tab::Path {
                 self.path_page(ui, frame);
+            } else if self.tab == Tab::Tools {
+                self.tools_page(ui);
             } else {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                     Tab::Project => self.project_page(ui),
-                    Tab::Path => unreachable!(),
-                    Tab::Tools => self.tools_page(ui),
+                    Tab::Path | Tab::Tools => unreachable!(),
                     Tab::Environments => self.environments_page(ui),
                     Tab::Processes => self.processes_page(ui),
                     Tab::Ports => self.ports_page(ui),
@@ -1177,7 +1061,8 @@ impl eframe::App for App {
         });
 
         if self.running.is_some()
-            || self.version_rx.is_some()
+            || self.path_preview.busy()
+            || self.tools.busy()
             || self.port_rx.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));

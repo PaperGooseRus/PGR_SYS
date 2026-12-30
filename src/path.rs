@@ -8,6 +8,7 @@ use std::{
 };
 
 pub(crate) mod layout;
+pub(crate) mod scanner;
 
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -105,7 +106,7 @@ pub(crate) fn tool_key(name: &str) -> String {
     }
 }
 
-fn plain_name(name: &str) -> bool {
+pub(crate) fn plain_name(name: &str) -> bool {
     !name.is_empty()
         && !matches!(name, "." | "..")
         && !name.chars().any(|ch| {
@@ -113,7 +114,7 @@ fn plain_name(name: &str) -> bool {
         })
 }
 
-fn executable(file: &Path) -> bool {
+pub(crate) fn executable(file: &Path) -> bool {
     let Ok(metadata) = file.metadata() else {
         return false;
     };
@@ -138,6 +139,33 @@ fn executable(file: &Path) -> bool {
     {
         true
     }
+}
+
+/// Кандидаты одного имени непосредственно в одном каталоге, без запуска.
+pub(crate) fn directory_candidates(dir: &Path, name: &str) -> Vec<(PathBuf, bool)> {
+    if !plain_name(name) {
+        return Vec::new();
+    }
+    let filenames = if cfg!(windows) {
+        match Path::new(name).extension().and_then(OsStr::to_str) {
+            None => vec![
+                (format!("{name}.exe"), false),
+                (format!("{name}.cmd"), true),
+                (format!("{name}.bat"), true),
+            ],
+            Some(ext) if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") => {
+                vec![(name.to_owned(), true)]
+            }
+            _ => vec![(name.to_owned(), false)],
+        }
+    } else {
+        vec![(name.to_owned(), false)]
+    };
+    filenames.into_iter().filter_map(|(filename, wrapper)| {
+        let file = dir.join(filename);
+        let available = if wrapper { file.is_file() } else { executable(&file) };
+        available.then_some((file, wrapper))
+    }).collect()
 }
 
 pub(crate) struct Resolver {
@@ -182,38 +210,10 @@ impl Resolver {
             return Vec::new();
         }
 
-        let filenames = if cfg!(windows) {
-            match Path::new(name).extension().and_then(OsStr::to_str) {
-                None => vec![
-                    (format!("{name}.exe"), false),
-                    (format!("{name}.cmd"), true),
-                    (format!("{name}.bat"), true),
-                ],
-                Some(ext) if ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat") => {
-                    vec![(name.to_owned(), true)]
-                }
-                _ => vec![(name.to_owned(), false)],
-            }
-        } else {
-            vec![(name.to_owned(), false)]
-        };
-
         let mut found = Vec::new();
         for row in self.rows.iter().filter(|row| row.enabled) {
-            for (filename, wrapper) in &filenames {
-                let file = row.dir.join(filename);
-                let available = if *wrapper {
-                    file.is_file()
-                } else {
-                    executable(&file)
-                };
-                if available {
-                    found.push(Candidate {
-                        file,
-                        source: row.source,
-                        wrapper: *wrapper,
-                    });
-                }
+            for (file, wrapper) in directory_candidates(&row.dir, name) {
+                found.push(Candidate { file, source: row.source, wrapper });
             }
         }
         found

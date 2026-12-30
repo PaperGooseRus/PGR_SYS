@@ -1,0 +1,134 @@
+//! Явная проверка версии выбранного файла. Обёртки не становятся обычными задачами.
+use crate::{background::Background, path::scanner::{file_kind, FileKind}, workspace::{check_version, profile_command, Project}};
+use eframe::egui;
+use std::{collections::BTreeMap, path::{Path, PathBuf}, process::Command};
+
+fn probe_command(file: &Path, arguments: &str, project: Option<(&Project, usize)>) -> Result<Command, String> {
+    if !file.is_absolute() {
+        return Err("Для проверки нужен абсолютный путь к файлу.".into());
+    }
+    let args: Vec<_> = arguments.lines().map(str::trim).filter(|arg| !arg.is_empty()).collect();
+    if args.iter().any(|arg| arg.contains('\0')) {
+        return Err("Аргументы содержат нулевой символ.".into());
+    }
+
+    let mut command = match file_kind(file) {
+        Some(FileKind::Executable) => {
+            if let Some((project, index)) = project {
+                if project.root().is_ok() {
+                    let path = file.to_str().ok_or("Путь файла не представим как текст.")?;
+                    profile_command(project, &project.profiles[index], path, arguments)?
+                } else {
+                    let mut command = Command::new(file);
+                    command.args(args.iter().copied());
+                    command
+                }
+            } else {
+                let mut command = Command::new(file);
+                command.args(args.iter().copied());
+                command
+            }
+        }
+        #[cfg(windows)]
+        Some(FileKind::Wrapper) => wrapper_command(file, &args, project)?,
+        _ => return Err("Файл недоступен или не поддерживается для проверки версии.".into()),
+    };
+    if !project.is_some_and(|(project, _)| project.root().is_ok()) {
+        if let Some(parent) = file.parent() { command.current_dir(parent); }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn wrapper_command(file: &Path, args: &[&str], project: Option<(&Project, usize)>) -> Result<Command, String> {
+    use std::os::windows::process::CommandExt;
+    let path = file.to_str().ok_or("Путь обёртки не представим как текст.")?;
+    // CMD расширяет %, ! и специальные символы. Не допускаем произвольную
+    // команду; обёртки запускаются только с заранее разрешёнными аргументами.
+    if path.chars().any(|ch| ch.is_control() || matches!(ch, '"' | '%' | '!' | '^' | '&' | '|' | '<' | '>')) {
+        return Err("Путь содержит специальные символы CMD; проверка обёртки недоступна.".into());
+    }
+    if args.is_empty() || args.len() > 3 || args.iter().any(|arg| {
+        !matches!(*arg, "--version" | "-version" | "-v" | "-V" | "version" | "--client")
+    }) {
+        return Err("Для CMD/BAT разрешены только известные аргументы проверки версии.".into());
+    }
+    let root = std::env::var_os("SystemRoot").map(PathBuf::from)
+        .filter(|path| path.is_absolute()).ok_or("Не задан SystemRoot.")?;
+    let cmd = root.join("System32/cmd.exe");
+    let mut command = if let Some((project, index)) = project.filter(|(project, _)| project.root().is_ok()) {
+        let cmd = cmd.to_str().ok_or("Путь cmd.exe не представим как текст.")?;
+        profile_command(project, &project.profiles[index], cmd, "")?
+    } else {
+        Command::new(cmd)
+    };
+    command.args(["/D", "/V:OFF", "/S", "/C"]);
+    // Двойное внешнее кавычение требуется для /S /C при пути с пробелами.
+    command.raw_arg(format!("\"\"{path}\" {}\"", args.join(" ")));
+    Ok(command)
+}
+
+pub(crate) struct ProbeResult {
+    pub arguments: String,
+    pub result: Result<String, String>,
+}
+
+struct Pending {
+    file: PathBuf,
+    arguments: String,
+    generation: u64,
+    worker: Background<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Probes {
+    pub results: BTreeMap<PathBuf, ProbeResult>,
+    pending: Option<Pending>,
+    generation: u64,
+}
+
+impl Probes {
+    pub fn busy(&self) -> bool { self.pending.is_some() }
+
+    pub fn pending_file(&self) -> Option<&Path> {
+        self.pending.as_ref().map(|pending| pending.file.as_path())
+    }
+
+    pub fn start(&mut self, ctx: &egui::Context, file: PathBuf, arguments: String,
+        project: Option<(Project, usize)>) {
+        if self.busy() { return; }
+        self.results.remove(&file);
+        let path = file.clone();
+        let args = arguments.clone();
+        self.pending = Some(Pending {
+            file,
+            arguments,
+            generation: self.generation,
+            worker: Background::start(ctx, move || {
+                check_version(probe_command(&path, &args,
+                    project.as_ref().map(|(project, index)| (project, *index)))?)
+            }),
+        });
+    }
+
+    pub fn poll(&mut self) {
+        let Some(result) = self.pending.as_ref().and_then(|pending| pending.worker.poll())
+            else { return; };
+        let Some(pending) = self.pending.take() else { return; };
+        if self.generation == pending.generation {
+            self.results.insert(pending.file, ProbeResult { arguments: pending.arguments, result });
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.results.clear();
+        // Не используем результат из старого окружения, но оставляем операцию
+        // занятою до окончания, чтобы параллельно не запускать установщик.
+        self.generation = self.generation.wrapping_add(1);
+    }
+}

@@ -1,3 +1,5 @@
+mod background;
+mod tools;
 mod path;
 mod workspace;
 mod workspace_ui;

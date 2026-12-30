@@ -1,4 +1,7 @@
-use super::layout::{action_button, editor_columns, touching_lists};
+use super::{
+    layout::{action_button, editor_columns, editor_with_preview, touching_lists},
+    scanner::{windows_directory, Preview},
+};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -251,6 +254,19 @@ impl Draft {
     }
 }
 
+/// Считываем актуальные значения реестра для поиска установленных инструментов.
+/// Это не изменяет PATH текущего процесса и не использует черновики редактора.
+pub(crate) fn registered_path_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    for scope in [Scope::Machine, Scope::User] {
+        if let Ok(draft) = Draft::load(scope) {
+            dirs.extend(draft.entries.iter()
+                .filter_map(|entry| windows_directory(entry, draft.expandable()).ok()));
+        }
+    }
+    dirs
+}
+
 fn notify_windows() {
     let _ = std::thread::Builder::new()
         .name("path-notify".into())
@@ -378,7 +394,12 @@ impl Editor {
         Ok(())
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &mut eframe::Frame,
+        preview: &mut Preview,
+    ) {
         self.tick();
 
         ui.heading("PATH Windows");
@@ -405,7 +426,8 @@ impl Editor {
         }
 
         // Системный и пользовательский списки расположены вплотную.
-        let (mut lists, mut actions) = editor_columns(ui);
+        let (mut editor, mut below) = editor_with_preview(ui);
+        let (mut lists, mut actions) = editor_columns(&mut editor);
         let (mut system, mut user) = touching_lists(&mut lists);
 
         self.show_scope(
@@ -426,6 +448,13 @@ impl Editor {
                 self.show_actions(ui, frame, &mut selected);
             });
 
+        let index = self.scope.index();
+        let target = selected[index].and_then(|row| {
+            let draft = self.drafts[index].as_ref()?.as_ref().ok()?;
+            let entry = draft.entries.get(row)?;
+            Some(windows_directory(entry, draft.expandable()))
+        });
+        preview.show(&mut below, target);
         ui.ctx().data_mut(|data| data.insert_temp(selected_id, selected));
     }
 

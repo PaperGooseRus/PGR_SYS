@@ -6,7 +6,7 @@ const ACTION_HEIGHT: f32 = 30.0;
 #[cfg(windows)]
 const LIST_PADDING: f32 = 6.0;
 
-fn child(ui: &mut egui::Ui, id: &'static str, rect: egui::Rect) -> egui::Ui {
+pub(crate) fn child(ui: &mut egui::Ui, id: &'static str, rect: egui::Rect) -> egui::Ui {
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(id)
@@ -72,4 +72,24 @@ pub(crate) fn action_button(
             .truncate()
             .min_size(egui::vec2(width, ACTION_HEIGHT)),
     )
+}
+
+
+/// Верхний редактор и поле предпросмотра ниже него, с независимой прокруткой.
+pub(crate) fn editor_with_preview(ui: &mut egui::Ui) -> (egui::Ui, egui::Ui) {
+    let size = ui.available_size().max(egui::Vec2::ZERO);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let gap = ui.spacing().item_spacing.y;
+    let usable = (rect.height() - gap).max(0.0);
+    let divider = rect.top() + usable * 0.64;
+    let editor = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), divider));
+    let preview = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), (divider + gap).min(rect.bottom())),
+        rect.max,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(rect.left(), divider), egui::pos2(rect.right(), divider)],
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+    (child(ui, "editor", editor), child(ui, "preview", preview))
 }

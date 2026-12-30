@@ -96,6 +96,8 @@ pub(crate) struct Profile {
     pub variables: String,
     pub tools: String,
     pub pins: BTreeMap<String, PathBuf>,
+    // Дополнительные версии, зарегистрированные вручную для данного профиля.
+    pub tool_locations: BTreeMap<String, Vec<PathBuf>>,
     pub tasks: Vec<Task>,
     pub terminal: String,
     pub terminal_args: String,
@@ -412,24 +414,27 @@ impl Running {
 
 pub(crate) fn check_version(command: Command) -> Result<String, String> {
     let mut running = Running::spawn(command, "Проверка версии".into())?;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(10);
 
     loop {
         match running.child.try_wait().map_err(|error| error.to_string())? {
-            Some(status) if !status.success() => {
-                return Err(format!("Команда версии завершилась: {status}"));
-            }
-            Some(_) => {
-                let drain_until = Instant::now() + Duration::from_millis(150);
+            Some(status) => {
+                let drain_until = Instant::now() + Duration::from_millis(200);
                 while Instant::now() < drain_until
                     && !running.readers.iter().all(|reader| reader.is_finished())
                 {
                     thread::sleep(Duration::from_millis(10));
                 }
-                return Ok(running.output().lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("Команда завершилась без вывода.")
-                    .chars().take(500).collect());
+                let text: String = running.output().lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .take(32).collect::<Vec<_>>().join("\n")
+                    .chars().take(3000).collect();
+                if status.success() {
+                    return Ok(if text.is_empty() {
+                        "Команда завершилась без вывода.".into()
+                    } else { text });
+                }
+                return Err(format!("Команда версии завершилась: {status}\n{text}"));
             }
             None if Instant::now() >= deadline => {
                 running.stop().map_err(|error| {
@@ -533,6 +538,10 @@ mod tests {
             enabled: false,
         }];
         project.profiles[0].isolated_path = true;
+        project.profiles[0].tool_locations.insert("compiler".into(), vec![
+            PathBuf::from("sdk-v1/bin/compiler.exe"),
+            PathBuf::from("sdk-v2/bin/compiler.exe"),
+        ]);
         project.profiles[1].paths.push(PathEntry::new("tests/bin"));
 
         let expected = vec![project, Project::new()];
@@ -544,6 +553,8 @@ mod tests {
         assert!(restored[0].profiles[0].isolated_path);
         assert!(!restored[0].profiles[1].isolated_path);
         assert!(!restored[1].profiles[0].isolated_path);
+        assert_eq!(restored[0].profiles[0].tool_locations["compiler"].len(), 2);
+        assert!(restored[0].profiles[1].tool_locations.is_empty());
     }
 
     #[test]
@@ -557,6 +568,7 @@ mod tests {
 
         let profile: Profile = eframe::get_value(&storage, "legacy").unwrap();
         assert!(!profile.isolated_path);
+        assert!(profile.tool_locations.is_empty());
         assert_eq!(profile.paths[0].directory, "tools");
         assert!(profile.paths[0].enabled);
     }
